@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: none;
+    background-color: #07080c;
+    color: #ece6da;
+    font-family: "Rajdhani", "Bahnschrift", "DIN Alternate", "Trebuchet MS", sans-serif;
+  }
+}
+
+.font-display {
+  font-family: "Cinzel", "Trajan Pro", Georgia, serif;
+}
+
+.font-ui {
+  font-family: "Rajdhani", "Bahnschrift", "DIN Alternate", "Trebuchet MS", sans-serif;
+}
+
+.font-mono-hud {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+.stitch-panel {
+  background-color: rgba(10, 12, 17, 0.9);
+  border: 1px solid rgba(168, 134, 88, 0.34);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 224, 178, 0.08);
+}
+
+.stitch-panel-strong {
+  background-color: rgba(11, 13, 18, 0.96);
+  border: 1px solid rgba(182, 145, 92, 0.45);
+  box-shadow:
+    0 22px 60px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 224, 178, 0.1);
+}
+
+.touch-btn {
+  background-color: rgba(11, 13, 19, 0.84);
+  border: 1px solid rgba(182, 145, 92, 0.42);
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 224, 178, 0.1);
+  touch-action: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.touch-btn:active {
+  transform: scale(0.94);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-text-shadow {
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.92), 0 0 1px rgba(0, 0, 0, 0.95);
+}
