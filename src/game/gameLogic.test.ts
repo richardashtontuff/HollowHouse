@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BASEMENT_STAIR_ZONE,
   FLOOR_0_Y,
   FLOOR_1_Y,
+  FLOOR_B1_Y,
   GRANNY_RADIUS,
+  HIDING_SPOTS,
+  HOUSE_COLLIDERS,
   HOUSE_CONTAINERS,
   HOUSE_DOORS,
+  HOUSE_OBSTACLES,
   HOUSE_ROOMS,
   HOUSE_WALLS,
   HOUSE_WAYPOINTS,
@@ -15,9 +20,12 @@ import {
 } from './levelData';
 import {
   DoorCollisionState,
+  getDoorAABB,
   groundHeightAt,
   hasLineOfSight,
+  moveCircleWithCollisions,
   resolveCircleWallCollisions,
+  segmentIntersectsAABB,
 } from './physics';
 import {
   createInitialGrannyState,
@@ -84,6 +92,21 @@ test('player spawn is clear of walls and has open path through bedroom door to f
   assert.equal(spawnLos, true, 'Player spawn yaw must face clear doorway, never a wall');
 });
 
+test('bed hiding cameras stay above the floor and below the bed frame', () => {
+  const beds = HIDING_SPOTS.filter((spot) => spot.kind === 'bed');
+  assert.equal(beds.length, 2, 'Both bedrooms should have an under-bed hiding spot');
+  for (const bed of beds) {
+    assert.ok(
+      bed.hideY > bed.y + 0.3,
+      `${bed.name} camera must stay above the floor`,
+    );
+    assert.ok(
+      bed.hideY < bed.y + 0.49,
+      `${bed.name} camera must stay below the 0.49m frame underside`,
+    );
+  }
+});
+
 test('staircase smoothly interpolates floor elevation between Ground (0) and Upper (3.6)', () => {
   const bottomY = groundHeightAt(2.8, 1.5, 0);
   const midY = groundHeightAt(2.8, -2.0, 1.5);
@@ -93,10 +116,123 @@ test('staircase smoothly interpolates floor elevation between Ground (0) and Upp
   assert.equal(topY, FLOOR_1_Y);
 });
 
+test('under-stair space stays grounded and solid treads prevent phasing through the flight', () => {
+  assert.equal(groundHeightAt(2.8, -2.0, FLOOR_0_Y), FLOOR_0_Y);
+  assert.ok(groundHeightAt(2.8, -2.0, 1.8) > 1.5);
+  const blocked = resolveCircleWallCollisions(2.8, 0, -1.0, PLAYER_RADIUS, HOUSE_COLLIDERS, []);
+  assert.ok(Math.hypot(blocked.x - 2.8, blocked.z + 1.0) > 0.2, 'A player must not pass through a stair tread');
+});
+
+test('cellar stairs beneath the main flight connect to the furnished basement', () => {
+  const centerX = (BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5;
+  const middleZ = (BASEMENT_STAIR_ZONE.topZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5;
+  assert.ok(Math.abs(groundHeightAt(centerX, BASEMENT_STAIR_ZONE.topZ, 0)) < 0.001);
+  assert.ok(Math.abs(groundHeightAt(centerX, middleZ, -1.8) - FLOOR_B1_Y * 0.5) < 0.01);
+  assert.equal(groundHeightAt(centerX, BASEMENT_STAIR_ZONE.bottomZ, FLOOR_B1_Y), FLOOR_B1_Y);
+  let y = 0;
+  for (let z = BASEMENT_STAIR_ZONE.topZ; z >= BASEMENT_STAIR_ZONE.bottomZ; z -= 0.4) {
+    y = groundHeightAt(centerX, z, y);
+  }
+  assert.ok(y <= -3.0, `Large-frame movement should still descend the cellar stairs, got y=${y}`);
+  assert.equal(groundHeightAt(8.0, 8.0, FLOOR_B1_Y), FLOOR_B1_Y);
+  assert.equal(getRoomAtPosition(8.0, FLOOR_B1_Y, 8.0).name, 'The Cellar');
+});
+
+test('cellar door closes the under-stair opening and swings clear when opened', () => {
+  const cellar = makeDefaultDoors().find((door) => door.def.id === 'door_cellar')!;
+  const closed = moveCircleWithCollisions(0.6, -2.0, 2.0, -2.0, 0, PLAYER_RADIUS, HOUSE_WALLS, [cellar]);
+  assert.ok(closed.x < 1.0, `Closed cellar door should block its passage, got x=${closed.x}`);
+  cellar.openAmount = 1;
+  const opened = moveCircleWithCollisions(0.6, -2.0, 2.0, -2.0, 0, PLAYER_RADIUS, HOUSE_WALLS, [cellar]);
+  assert.ok(opened.x > 1.6, `Opened cellar door should allow entry, got x=${opened.x}`);
+});
+
+test('attic door is on the north landing side of the upper stairwell railing', () => {
+  const attic = makeDefaultDoors().find((door) => door.def.id === 'door_attic')!;
+  const doorBox = getDoorAABB(attic);
+  const southRail = HOUSE_WALLS.find((wall) => wall.id === 'u_rail_s')!;
+  const overlaps =
+    doorBox.minX < southRail.maxX && doorBox.maxX > southRail.minX &&
+    doorBox.minZ < southRail.maxZ && doorBox.maxZ > southRail.minZ;
+  assert.equal(overlaps, false, 'Attic doorway must not share space with the stair guardrail');
+  assert.ok(
+    doorBox.maxZ < southRail.minZ,
+    'Attic doorway belongs north of the stair rail, not on the south/wrong side',
+  );
+});
+
 test('circle-vs-AABB collision prevents walking through exterior and interior walls', () => {
   // Attempt to walk straight through west exterior wall at x = -11.1
   const res = resolveCircleWallCollisions(-11.0, 0, 5.0, PLAYER_RADIUS, HOUSE_WALLS, []);
   assert.ok(res.x >= -10.9 + PLAYER_RADIUS - 0.01, `Player pushed inside wall: ${res.x}`);
+});
+
+test('closed doors block passage and open door leaves remain solid', () => {
+  const bedroom = makeDefaultDoors().find((door) => door.def.id === 'door_bedroom')!;
+  bedroom.openAmount = 0;
+  const closed = moveCircleWithCollisions(
+    -4.8,
+    5.4,
+    -3.2,
+    5.4,
+    0,
+    PLAYER_RADIUS,
+    HOUSE_WALLS,
+    [bedroom],
+  );
+  assert.ok(closed.x < -4.0, `Closed door should block crossing, got x=${closed.x}`);
+
+  bedroom.openAmount = 1;
+  const leafCenterX = -4.0 - Math.sin(Math.PI * 0.48) * 0.8;
+  const leafCenterZ = 4.6 + Math.cos(Math.PI * 0.48) * 0.8;
+  const pushed = resolveCircleWallCollisions(
+    leafCenterX,
+    0,
+    leafCenterZ,
+    PLAYER_RADIUS,
+    HOUSE_WALLS,
+    [bedroom],
+  );
+  assert.ok(
+    Math.hypot(pushed.x - leafCenterX, pushed.z - leafCenterZ) > 0.1,
+    'The swung-open leaf must still push the player out',
+  );
+});
+
+test('swept movement cannot tunnel through thin walls or solid furniture', () => {
+  const throughWall = moveCircleWithCollisions(
+    -3.0,
+    3.0,
+    -5.0,
+    3.0,
+    0,
+    PLAYER_RADIUS,
+    HOUSE_WALLS,
+    [],
+  );
+  assert.ok(throughWall.x >= -3.85 + PLAYER_RADIUS - 0.01);
+
+  const table = HOUSE_OBSTACLES.find((box) => box.id === 'ob_dining_table')!;
+  const centerX = (table.minX + table.maxX) * 0.5;
+  const centerZ = (table.minZ + table.maxZ) * 0.5;
+  const outOfTable = resolveCircleWallCollisions(
+    centerX,
+    0,
+    centerZ,
+    PLAYER_RADIUS,
+    HOUSE_OBSTACLES,
+    [],
+  );
+  assert.ok(
+    Math.hypot(outOfTable.x - centerX, outOfTable.z - centerZ) > 0.5,
+    'Furniture footprints must eject an overlapping actor',
+  );
+});
+
+test('floor selection does not teleport mid-stair actors or flying decoys upstairs', () => {
+  assert.equal(groundHeightAt(2.8, 2.2, 2.0), FLOOR_0_Y);
+  assert.equal(groundHeightAt(-7.0, 0.0, 2.0), FLOOR_0_Y);
+  assert.equal(groundHeightAt(-7.0, 0.0, FLOOR_1_Y), FLOOR_1_Y);
 });
 
 test('waypoint graph connects spawn area to upper floor and locked areas once unlocked', () => {
@@ -111,6 +247,38 @@ test('waypoint graph connects spawn area to upper floor and locked areas once un
 
   const openStudy = findWaypointPath('g_foyer_s', 'g_study_in', new Set());
   assert.equal(openStudy[openStudy.length - 1], 'g_study_in');
+});
+
+test('Granny waypoint edges remain clear of solid furniture', () => {
+  for (const waypoint of HOUSE_WAYPOINTS) {
+    for (const neighborId of waypoint.neighbors) {
+      const neighbor = HOUSE_WAYPOINTS.find((candidate) => candidate.id === neighborId);
+      if (!neighbor || neighbor.floor !== waypoint.floor) continue;
+      for (const obstacle of HOUSE_OBSTACLES) {
+        if (obstacle.floor !== waypoint.floor) continue;
+        const expanded = {
+          ...obstacle,
+          minX: obstacle.minX - GRANNY_RADIUS,
+          maxX: obstacle.maxX + GRANNY_RADIUS,
+          minZ: obstacle.minZ - GRANNY_RADIUS,
+          maxZ: obstacle.maxZ + GRANNY_RADIUS,
+        };
+        assert.equal(
+          segmentIntersectsAABB(
+            waypoint.x,
+            waypoint.y + 1,
+            waypoint.z,
+            neighbor.x,
+            neighbor.y + 1,
+            neighbor.z,
+            expanded,
+          ),
+          false,
+          `${waypoint.id} -> ${neighbor.id} is blocked by ${obstacle.id}`,
+        );
+      }
+    }
+  }
 });
 
 test('Granny AI hears loud noises and enters investigate state', () => {
@@ -269,7 +437,7 @@ test('all required escape tools exist in deterministic house containers', () => 
 });
 
 test('getRoomAtPosition maps ground and upper rooms accurately for the house map', () => {
-  assert.equal(HOUSE_ROOMS.length, 8);
+  assert.equal(HOUSE_ROOMS.length, 9);
   assert.equal(getRoomAtPosition(PLAYER_SPAWN.x, 0, PLAYER_SPAWN.z).id, 'guest_bed');
   assert.equal(getRoomAtPosition(0, 0, 6.0).id, 'foyer');
   assert.equal(getRoomAtPosition(-7.5, 0, -3.0).id, 'parlor');

@@ -2,6 +2,8 @@ export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
 export type Difficulty = 'easy' | 'normal' | 'nightmare';
 
+export type HouseFloor = -1 | 0 | 1;
+
 export type ItemId =
   | 'study_key'
   | 'wire_cutters'
@@ -24,7 +26,7 @@ export interface ItemDef {
 
 export interface WallAABB {
   id: string;
-  floor: 0 | 1 | 'both';
+  floor: HouseFloor | 'both';
   minX: number;
   maxX: number;
   minZ: number;
@@ -37,7 +39,7 @@ export interface WallAABB {
 export interface DoorDef {
   id: string;
   name: string;
-  floor: 0 | 1;
+  floor: HouseFloor;
   hingeX: number;
   hingeZ: number;
   width: number;
@@ -55,7 +57,7 @@ export interface DoorDef {
 export interface ContainerDef {
   id: string;
   name: string;
-  floor: 0 | 1;
+  floor: HouseFloor;
   x: number;
   y: number;
   z: number;
@@ -70,12 +72,12 @@ export interface HidingSpotDef {
   id: string;
   name: string;
   kind: 'wardrobe' | 'bed';
-  floor: 0 | 1;
+  floor: HouseFloor;
   x: number;
   y: number;
   z: number;
   rotY: number;
-  /** Camera position inside hiding spot */
+  /** Camera position inside hiding spot; hideY is an absolute eye height. */
   hideX: number;
   hideY: number;
   hideZ: number;
@@ -91,7 +93,7 @@ export interface WorldItemPickup {
   x: number;
   y: number;
   z: number;
-  floor: 0 | 1;
+  floor: HouseFloor;
   collected: boolean;
 }
 
@@ -124,14 +126,14 @@ export interface Waypoint {
   x: number;
   y: number;
   z: number;
-  floor: 0 | 1;
+  floor: HouseFloor;
   neighbors: string[];
 }
 
 export interface RoomDef {
   id: string;
   name: string;
-  floor: 0 | 1;
+  floor: HouseFloor;
   minX: number;
   maxX: number;
   minZ: number;
@@ -194,7 +196,7 @@ export interface HudSnapshot {
   bestTimeSeconds: number | null;
   playerX: number;
   playerZ: number;
-  playerFloor: 0 | 1;
+  playerFloor: HouseFloor;
   roomName: string;
   openedContainerIds: string[];
   unlockedDoorIds: string[];

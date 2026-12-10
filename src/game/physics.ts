@@ -1,4 +1,10 @@
-import { FLOOR_0_Y, FLOOR_1_Y, STAIR_ZONE } from './levelData';
+import {
+  BASEMENT_STAIR_ZONE,
+  FLOOR_0_Y,
+  FLOOR_1_Y,
+  FLOOR_B1_Y,
+  STAIR_ZONE,
+} from './levelData';
 import { DoorDef, WallAABB } from './types';
 
 export interface DoorCollisionState {
@@ -7,67 +13,234 @@ export interface DoorCollisionState {
   locked: boolean;
 }
 
+/** Oriented footprint of the actual swinging door leaf. */
+export interface DoorCollider {
+  centerX: number;
+  centerZ: number;
+  axisX: number;
+  axisZ: number;
+  halfWidth: number;
+  halfThickness: number;
+  minY: number;
+  maxY: number;
+}
+
+export interface CircleMoveResult {
+  x: number;
+  z: number;
+  hit: boolean;
+}
+
 /**
  * Computes the walkable floor Y height at (x, z) given the actor's current Y.
- * Smoothly interpolates along the staircase between ground (0) and upper floor (3.6).
+ * The staircase is a real ramp; elsewhere height only changes to the upper floor
+ * when the actor is already near that floor. This prevents mid-stair or thrown
+ * objects from spontaneously snapping to the floor above.
  */
 export function groundHeightAt(x: number, z: number, currentY: number): number {
+  const inCellarStair =
+    x >= BASEMENT_STAIR_ZONE.minX &&
+    x <= BASEMENT_STAIR_ZONE.maxX &&
+    z <= BASEMENT_STAIR_ZONE.topZ &&
+    z >= BASEMENT_STAIR_ZONE.bottomZ;
+
+  if (inCellarStair) {
+    const t = (BASEMENT_STAIR_ZONE.topZ - z) /
+      (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ);
+    const stairY = Math.max(0, Math.min(1, t)) * FLOOR_B1_Y;
+    // The cellar stairs only attach to the kitchen floor at their top and to
+    // the cellar at their foot. This avoids snapping actors onto the ramp when
+    // they pass nearby at either level.
+    if (Math.abs(currentY - stairY) <= 1.1 || (currentY > -0.35 && stairY > -0.2)) {
+      return stairY;
+    }
+  }
+
+  if (currentY < -0.8 && x >= 1.3 && x <= 11.2 && z >= -6.1 && z <= 12.6) {
+    return FLOOR_B1_Y;
+  }
+
   const inStairX = x >= STAIR_ZONE.minX - 0.15 && x <= STAIR_ZONE.maxX + 0.15;
   const inStairZ = z <= STAIR_ZONE.bottomZ + 0.35 && z >= STAIR_ZONE.topZ - 0.35;
 
   if (inStairX && inStairZ) {
     const t = (STAIR_ZONE.bottomZ - z) / (STAIR_ZONE.bottomZ - STAIR_ZONE.topZ);
-    const clamped = Math.max(0, Math.min(1, t));
-    return clamped * FLOOR_1_Y;
+    const stairY = Math.max(0, Math.min(1, t)) * FLOOR_1_Y;
+    // Only follow the grand-stair ramp when already on it. The open space
+    // beneath the flight stays at ground level instead of snapping to its height.
+    if (
+      Math.abs(currentY - stairY) <= 0.42 ||
+      (currentY <= 0.35 && stairY <= 0.2) ||
+      (currentY >= FLOOR_1_Y - 0.35 && stairY >= FLOOR_1_Y - 0.2)
+    ) {
+      return stairY;
+    }
   }
 
-  // Otherwise snap to whichever floor the actor is closer to
-  return currentY >= FLOOR_1_Y * 0.5 ? FLOOR_1_Y : FLOOR_0_Y;
+  if (currentY > FLOOR_1_Y - 0.9 && isUpperFloorAt(x, z)) {
+    return FLOOR_1_Y;
+  }
+  return FLOOR_0_Y;
+}
+
+/** True where an upper-floor slab actually exists (the stairwell is a hole). */
+export function isUpperFloorAt(x: number, z: number): boolean {
+  const inWestSlab = x >= -11.0 && x <= 1.4 && z >= -8.2 && z <= 12.2;
+  const inSouthSlab = x >= 1.4 && x <= 11.4 && z >= 1.8 && z <= 12.2;
+  const inNorthSlab = x >= 1.4 && x <= 11.4 && z >= -8.2 && z <= -5.5;
+  const inEastSlab = x >= 4.0 && x <= 11.2 && z >= -5.65 && z <= 1.85;
+  return inWestSlab || inSouthSlab || inNorthSlab || inEastSlab;
 }
 
 /**
- * Builds the dynamic AABB of a closed (or mostly closed) door leaf so actors cannot walk through closed doors.
- * Doors that are opened past 55% allow passage.
+ * Returns the door leaf's oriented collision footprint at its current angle.
+ * Unlike the old 55% cutoff, the leaf remains solid at every swing angle.
  */
-export function getDoorAABB(door: DoorCollisionState): WallAABB | null {
-  if (door.openAmount > 0.55) return null;
+export function getDoorCollider(door: DoorCollisionState): DoorCollider {
   const { def } = door;
-  const thickness = 0.14;
-  const baseMinY = def.floor === 1 ? FLOOR_1_Y : FLOOR_0_Y;
-  const maxY = baseMinY + def.height;
+  const angle = door.openAmount * (Math.PI * 0.48) * def.openSign;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const closedX = def.axis === 'x' ? def.dir : 0;
+  const closedZ = def.axis === 'z' ? def.dir : 0;
 
-  if (def.axis === 'x') {
-    const x1 = def.hingeX;
-    const x2 = def.hingeX + def.width * def.dir;
+  // Three.js rotates +X toward -Z and +Z toward +X for positive Y rotation.
+  const axisX = closedX * cos + closedZ * sin;
+  const axisZ = -closedX * sin + closedZ * cos;
+  const baseY = def.floor === 1 ? FLOOR_1_Y : FLOOR_0_Y;
+
+  return {
+    centerX: def.hingeX + axisX * def.width * 0.5,
+    centerZ: def.hingeZ + axisZ * def.width * 0.5,
+    axisX,
+    axisZ,
+    halfWidth: def.width * 0.5,
+    halfThickness: 0.055,
+    minY: baseY,
+    maxY: baseY + def.height,
+  };
+}
+
+/** Conservative AABB retained for broad-phase tools and tests. */
+export function getDoorAABB(door: DoorCollisionState): WallAABB {
+  const c = getDoorCollider(door);
+  const extentX = Math.abs(c.axisX) * c.halfWidth + Math.abs(c.axisZ) * c.halfThickness;
+  const extentZ = Math.abs(c.axisZ) * c.halfWidth + Math.abs(c.axisX) * c.halfThickness;
+  return {
+    id: door.def.id,
+    floor: door.def.floor,
+    minX: c.centerX - extentX,
+    maxX: c.centerX + extentX,
+    minZ: c.centerZ - extentZ,
+    maxZ: c.centerZ + extentZ,
+    minY: c.minY,
+    maxY: c.maxY,
+  };
+}
+
+function resolveCircleAABB(
+  x: number,
+  z: number,
+  radius: number,
+  box: WallAABB,
+): { x: number; z: number; overlapped: boolean } {
+  const closestX = Math.max(box.minX, Math.min(x, box.maxX));
+  const closestZ = Math.max(box.minZ, Math.min(z, box.maxZ));
+  const dx = x - closestX;
+  const dz = z - closestZ;
+  const distSq = dx * dx + dz * dz;
+  if (distSq >= radius * radius) return { x, z, overlapped: false };
+
+  if (distSq > 1e-10) {
+    const dist = Math.sqrt(distSq);
+    const overlap = radius - dist;
     return {
-      id: def.id,
-      floor: def.floor,
-      minX: Math.min(x1, x2),
-      maxX: Math.max(x1, x2),
-      minZ: def.hingeZ - thickness,
-      maxZ: def.hingeZ + thickness,
-      minY: baseMinY,
-      maxY,
-    };
-  } else {
-    const z1 = def.hingeZ;
-    const z2 = def.hingeZ + def.width * def.dir;
-    return {
-      id: def.id,
-      floor: def.floor,
-      minX: def.hingeX - thickness,
-      maxX: def.hingeX + thickness,
-      minZ: Math.min(z1, z2),
-      maxZ: Math.max(z1, z2),
-      minY: baseMinY,
-      maxY,
+      x: x + (dx / dist) * overlap,
+      z: z + (dz / dist) * overlap,
+      overlapped: true,
     };
   }
+
+  // Circle center is inside the box: eject through the shallowest face.
+  const leftPen = x - box.minX;
+  const rightPen = box.maxX - x;
+  const nearPen = z - box.minZ;
+  const farPen = box.maxZ - z;
+  const minPen = Math.min(leftPen, rightPen, nearPen, farPen);
+  if (minPen === leftPen) return { x: box.minX - radius, z, overlapped: true };
+  if (minPen === rightPen) return { x: box.maxX + radius, z, overlapped: true };
+  if (minPen === nearPen) return { x, z: box.minZ - radius, overlapped: true };
+  return { x, z: box.maxZ + radius, overlapped: true };
+}
+
+function resolveCircleDoor(
+  x: number,
+  z: number,
+  radius: number,
+  door: DoorCollider,
+): { x: number; z: number; overlapped: boolean } {
+  const perpX = -door.axisZ;
+  const perpZ = door.axisX;
+  const dx = x - door.centerX;
+  const dz = z - door.centerZ;
+  const localX = dx * door.axisX + dz * door.axisZ;
+  const localZ = dx * perpX + dz * perpZ;
+  const closestX = Math.max(-door.halfWidth, Math.min(localX, door.halfWidth));
+  const closestZ = Math.max(-door.halfThickness, Math.min(localZ, door.halfThickness));
+  const deltaX = localX - closestX;
+  const deltaZ = localZ - closestZ;
+  const distSq = deltaX * deltaX + deltaZ * deltaZ;
+  if (distSq >= radius * radius) return { x, z, overlapped: false };
+
+  let pushX = 0;
+  let pushZ = 0;
+  if (distSq > 1e-10) {
+    const dist = Math.sqrt(distSq);
+    const overlap = radius - dist;
+    const nx = deltaX / dist;
+    const nz = deltaZ / dist;
+    pushX = (door.axisX * nx + perpX * nz) * overlap;
+    pushZ = (door.axisZ * nx + perpZ * nz) * overlap;
+  } else {
+    const penX = door.halfWidth - Math.abs(localX);
+    const penZ = door.halfThickness - Math.abs(localZ);
+    if (penX < penZ) {
+      const sign = localX < 0 ? -1 : 1;
+      pushX = door.axisX * sign * (penX + radius);
+      pushZ = door.axisZ * sign * (penX + radius);
+    } else {
+      const sign = localZ < 0 ? -1 : 1;
+      pushX = perpX * sign * (penZ + radius);
+      pushZ = perpZ * sign * (penZ + radius);
+    }
+  }
+  return { x: x + pushX, z: z + pushZ, overlapped: true };
+}
+
+function stairSurfaceHeightAt(x: number, z: number, stairId: string): number | null {
+  if (stairId.startsWith('stair_main_step_')) {
+    if (
+      x < STAIR_ZONE.minX - 0.08 || x > STAIR_ZONE.maxX + 0.08 ||
+      z > STAIR_ZONE.bottomZ + 0.08 || z < STAIR_ZONE.topZ - 0.08
+    ) return null;
+    const t = (STAIR_ZONE.bottomZ - z) / (STAIR_ZONE.bottomZ - STAIR_ZONE.topZ);
+    return Math.max(0, Math.min(1, t)) * FLOOR_1_Y;
+  }
+  if (stairId.startsWith('stair_cellar_step_')) {
+    if (
+      x < BASEMENT_STAIR_ZONE.minX - 0.08 || x > BASEMENT_STAIR_ZONE.maxX + 0.08 ||
+      z > BASEMENT_STAIR_ZONE.topZ + 0.08 || z < BASEMENT_STAIR_ZONE.bottomZ - 0.08
+    ) return null;
+    const t = (BASEMENT_STAIR_ZONE.topZ - z) /
+      (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ);
+    return Math.max(0, Math.min(1, t)) * FLOOR_B1_Y;
+  }
+  return null;
 }
 
 /**
- * Resolves circle (x, z, radius) against a list of WallAABBs that overlap [actorY + 0.25, actorY + 1.6].
- * Performs 2 iterations for crisp corner sliding.
+ * Resolves circle (x, z, radius) against walls, solid props, stair treads, and
+ * the actual oriented door leaves overlapping the actor's vertical span.
  */
 export function resolveCircleWallCollisions(
   x: number,
@@ -80,63 +253,100 @@ export function resolveCircleWallCollisions(
   let rx = x;
   let rz = z;
   const actorFoot = y + 0.28;
-  const actorHead = y + 1.55;
+  const actorHead = y + 1.72;
 
-  const activeBoxes: WallAABB[] = [];
+  const activeWalls: WallAABB[] = [];
   for (let i = 0; i < walls.length; i++) {
     const w = walls[i];
-    if (actorHead > w.minY && actorFoot < w.maxY) {
-      activeBoxes.push(w);
-    }
+    if (actorHead > w.minY && actorFoot < w.maxY) activeWalls.push(w);
   }
+  const activeDoors: DoorCollider[] = [];
   for (let i = 0; i < doors.length; i++) {
-    const da = getDoorAABB(doors[i]);
-    if (da && actorHead > da.minY && actorFoot < da.maxY) {
-      activeBoxes.push(da);
-    }
+    const d = getDoorCollider(doors[i]);
+    if (actorHead > d.minY && actorFoot < d.maxY) activeDoors.push(d);
   }
 
-  for (let iter = 0; iter < 2; iter++) {
-    for (let i = 0; i < activeBoxes.length; i++) {
-      const box = activeBoxes[i];
-      const closestX = Math.max(box.minX, Math.min(rx, box.maxX));
-      const closestZ = Math.max(box.minZ, Math.min(rz, box.maxZ));
-      const dx = rx - closestX;
-      const dz = rz - closestZ;
-      const distSq = dx * dx + dz * dz;
-
-      if (distSq < radius * radius) {
-        if (distSq > 1e-8) {
-          const dist = Math.sqrt(distSq);
-          const overlap = radius - dist;
-          rx += (dx / dist) * overlap;
-          rz += (dz / dist) * overlap;
-        } else {
-          // Inside AABB center fallback: push out along shallowest axis
-          const leftPen = rx - box.minX;
-          const rightPen = box.maxX - rx;
-          const topPen = rz - box.minZ;
-          const botPen = box.maxZ - rz;
-          const minPen = Math.min(leftPen, rightPen, topPen, botPen);
-          if (minPen === leftPen) rx = box.minX - radius;
-          else if (minPen === rightPen) rx = box.maxX + radius;
-          else if (minPen === topPen) rz = box.minZ - radius;
-          else rz = box.maxZ + radius;
-        }
+  // Extra iterations keep circle sliding crisp in doorways and furniture corners.
+  for (let iter = 0; iter < 4; iter++) {
+    let corrected = false;
+    for (let i = 0; i < activeWalls.length; i++) {
+      const wall = activeWalls[i];
+      const stairSurface = stairSurfaceHeightAt(rx, rz, wall.id);
+      // A character whose feet track the corresponding ramp is walking on that
+      // flight; otherwise the same tread acts as a hard ceiling/blocker from below.
+      const stairTolerance = wall.id.startsWith('stair_main_step_') ? 0.48 : 1.1;
+      if (stairSurface !== null && Math.abs(y - stairSurface) <= stairTolerance) continue;
+      const result = resolveCircleAABB(rx, rz, radius, wall);
+      if (result.overlapped) {
+        rx = result.x;
+        rz = result.z;
+        corrected = true;
       }
     }
+    for (let i = 0; i < activeDoors.length; i++) {
+      const result = resolveCircleDoor(rx, rz, radius, activeDoors[i]);
+      if (result.overlapped) {
+        rx = result.x;
+        rz = result.z;
+        corrected = true;
+      }
+    }
+    if (!corrected) break;
   }
 
-  // Clamp within house exterior bounds as extra safeguard
+  // Keep actors inside the exterior even after a large frame delta.
   rx = Math.max(-10.5, Math.min(10.5, rx));
   rz = Math.max(-7.5, Math.min(11.6, rz));
   return { x: rx, z: rz };
 }
 
 /**
+ * Sweeps an actor from A to B in radius-sized substeps. This prevents sprinting
+ * or a stalled frame from tunnelling through thin walls, doors, or props.
+ */
+export function moveCircleWithCollisions(
+  fromX: number,
+  fromZ: number,
+  toX: number,
+  toZ: number,
+  y: number,
+  radius: number,
+  walls: WallAABB[],
+  doors: DoorCollisionState[] = [],
+): CircleMoveResult {
+  const dx = toX - fromX;
+  const dz = toZ - fromZ;
+  const distance = Math.hypot(dx, dz);
+  if (distance < 1e-8) return { x: fromX, z: fromZ, hit: false };
+
+  const steps = Math.max(1, Math.ceil(distance / Math.max(0.06, radius * 0.45)));
+  let x = fromX;
+  let z = fromZ;
+  let hit = false;
+  for (let i = 0; i < steps; i++) {
+    const beforeX = x;
+    const beforeZ = z;
+    const resolved = resolveCircleWallCollisions(
+      x + dx / steps,
+      y,
+      z + dz / steps,
+      radius,
+      walls,
+      doors,
+    );
+    x = resolved.x;
+    z = resolved.z;
+    if (Math.hypot(x - beforeX, z - beforeZ) < Math.hypot(dx / steps, dz / steps) * 0.92) {
+      hit = true;
+    }
+  }
+  return { x, z, hit };
+}
+
+/**
  * Ray-vs-AABB slab intersection in 3D for line-of-sight checks.
  */
-function segmentIntersectsAABB(
+export function segmentIntersectsAABB(
   ax: number,
   ay: number,
   az: number,
@@ -148,7 +358,6 @@ function segmentIntersectsAABB(
   const dx = bx - ax;
   const dy = by - ay;
   const dz = bz - az;
-
   let tMin = 0;
   let tMax = 1;
 
@@ -157,7 +366,6 @@ function segmentIntersectsAABB(
     [ay, dy, box.minY, box.maxY],
     [az, dz, box.minZ, box.maxZ],
   ];
-
   for (let i = 0; i < 3; i++) {
     const [origin, dir, bMin, bMax] = axes[i];
     if (Math.abs(dir) < 1e-8) {
@@ -165,11 +373,7 @@ function segmentIntersectsAABB(
     } else {
       let t1 = (bMin - origin) / dir;
       let t2 = (bMax - origin) / dir;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
+      if (t1 > t2) [t1, t2] = [t2, t1];
       tMin = Math.max(tMin, t1);
       tMax = Math.min(tMax, t2);
       if (tMin > tMax) return false;
@@ -178,9 +382,45 @@ function segmentIntersectsAABB(
   return true;
 }
 
-/**
- * Returns true if there is an unobstructed line of sight between eye positions A and B.
- */
+function segmentIntersectsDoor(
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+  door: DoorCollider,
+): boolean {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dz = bz - az;
+  const perpX = -door.axisZ;
+  const perpZ = door.axisX;
+  const relX = ax - door.centerX;
+  const relZ = az - door.centerZ;
+
+  const origin = [relX * door.axisX + relZ * door.axisZ, ay, relX * perpX + relZ * perpZ];
+  const direction = [dx * door.axisX + dz * door.axisZ, dy, dx * perpX + dz * perpZ];
+  const min = [-door.halfWidth, door.minY, -door.halfThickness];
+  const max = [door.halfWidth, door.maxY, door.halfThickness];
+  let tMin = 0;
+  let tMax = 1;
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(direction[i]) < 1e-8) {
+      if (origin[i] < min[i] || origin[i] > max[i]) return false;
+    } else {
+      let t1 = (min[i] - origin[i]) / direction[i];
+      let t2 = (max[i] - origin[i]) / direction[i];
+      if (t1 > t2) [t1, t2] = [t2, t1];
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      if (tMin > tMax) return false;
+    }
+  }
+  return true;
+}
+
+/** Returns true if there is an unobstructed line of sight between A and B. */
 export function hasLineOfSight(
   ax: number,
   ay: number,
@@ -192,22 +432,15 @@ export function hasLineOfSight(
   doors: DoorCollisionState[] = [],
 ): boolean {
   for (let i = 0; i < walls.length; i++) {
-    if (segmentIntersectsAABB(ax, ay, az, bx, by, bz, walls[i])) {
-      return false;
-    }
+    if (segmentIntersectsAABB(ax, ay, az, bx, by, bz, walls[i])) return false;
   }
   for (let i = 0; i < doors.length; i++) {
-    const da = getDoorAABB(doors[i]);
-    if (da && segmentIntersectsAABB(ax, ay, az, bx, by, bz, da)) {
-      return false;
-    }
+    if (segmentIntersectsDoor(ax, ay, az, bx, by, bz, getDoorCollider(doors[i]))) return false;
   }
   return true;
 }
 
-/**
- * Shortest angle delta in [-PI, PI].
- */
+/** Shortest angle delta in [-PI, PI]. */
 export function angleDiff(current: number, target: number): number {
   let diff = (target - current) % (Math.PI * 2);
   if (diff > Math.PI) diff -= Math.PI * 2;

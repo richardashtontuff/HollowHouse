@@ -4,16 +4,28 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { VolumetricPass } from './VolumetricPass';
 import { createInitialGrannyState, stepGrannyAI } from './ai';
 import { HorrorAudio } from './audio';
 import { clampTouchLookDelta, isSyntheticMouseAfterTouch } from './inputMath';
 import {
+  RAYCAST_FRAGMENT_DECLARATIONS,
+  RAYCAST_FRAGMENT_LIGHTING,
+  RAYCAST_VERTEX_DECLARATIONS,
+  RAYCAST_VERTEX_WORLD_POSITION,
+  RaycastLighting,
+} from './lighting';
+import {
+  BASEMENT_STAIR_ZONE,
   FLOOR_0_Y,
   FLOOR_1_Y,
+  FLOOR_B1_Y,
   HIDING_SPOTS,
+  HOUSE_COLLIDERS,
   HOUSE_CONTAINERS,
   HOUSE_DOORS,
   HOUSE_WALLS,
+  HOUSE_WINDOWS,
   INITIAL_LOOSE_PICKUPS,
   ITEM_DEFS,
   PLAYER_EYE_CROUCH,
@@ -45,7 +57,7 @@ import {
 import {
   DoorCollisionState,
   groundHeightAt,
-  resolveCircleWallCollisions,
+  moveCircleWithCollisions,
 } from './physics';
 import { HouseTextures, createHouseTextures } from './textures';
 import {
@@ -121,6 +133,12 @@ interface ContainerRuntime {
 
 const BEST_TIME_STORAGE_KEY = 'hollow_house_best_time_v1';
 
+// Bed rigs are 1.38m wide by 2.10m long. These bounds add a small peek margin
+// beyond the frame while keeping the camera in the under-bed hiding volume.
+const BED_PEEK_HALF_WIDTH = 0.86;
+const BED_PEEK_HALF_LENGTH = 1.22;
+const BED_PEEK_MOVE_SPEED = 0.55;
+
 export class HouseEngine {
   private container: HTMLElement;
   private onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -132,9 +150,9 @@ export class HouseEngine {
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private gradePass: ShaderPass | null = null;
+  private volumetricPass: VolumetricPass | null = null;
   private flashlight!: THREE.SpotLight;
   private flashlightTarget = new THREE.Object3D();
-  private flashBeamMesh!: THREE.Mesh;
   private dustPoints!: THREE.Points;
   private occlusionMeshes: THREE.Object3D[] = [];
   private occlusionRaycaster = new THREE.Raycaster();
@@ -148,7 +166,7 @@ export class HouseEngine {
     uFlashCosOuter: { value: Math.cos(0.46) },
     uDustCenter: { value: new THREE.Vector3() },
   };
-  private foyerLight!: THREE.PointLight;
+  private raycastLighting = new RaycastLighting();
   private shaderTimeUniform = { value: 0 };
   private textures!: HouseTextures;
   private isSoftwareGl = false;
@@ -179,6 +197,8 @@ export class HouseEngine {
   private crouching = false;
   private flashlightOn = true;
   private hidingSpot: BuiltHidingSpot | null = null;
+  private hidingCameraLocalX = 0;
+  private hidingCameraLocalZ = 0;
   private trappedTimer = 0;
   private walkStepDist = 0;
   private headBobPhase = 0;
@@ -212,7 +232,6 @@ export class HouseEngine {
 
   // Atmospheric props
   private clockPendulum!: THREE.Group;
-  private emberLight!: THREE.PointLight;
 
   // Feel: hitstop, trauma camera shake, banners
   private hitstopTimer = 0;
@@ -268,6 +287,8 @@ export class HouseEngine {
     this.initRendererAndScene();
     this.buildHouseArchitecture();
     this.buildInteractiveProps();
+    this.applyRaycastLightingToScene();
+    this.collectShadowOccluders();
     this.buildParticles();
     this.bindEvents();
     this.resetWorldForNewRun();
@@ -297,6 +318,7 @@ export class HouseEngine {
         return true;
       }
     })();
+    this.raycastLighting.setLowQuality(this.isSoftwareGl);
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
@@ -304,11 +326,13 @@ export class HouseEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 0.92;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 0.65 : Math.min(window.devicePixelRatio, 2),
+      this.isSoftwareGl ? 0.5 : Math.min(window.devicePixelRatio, 1.5),
     );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    // Keep a tight flashlight shadow map even on software WebGL. Without it,
+    // surfaces read as translucent and the cone appears to shine through furniture.
+    this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     const width = Math.max(1, this.container.clientWidth || window.innerWidth);
@@ -319,195 +343,64 @@ export class HouseEngine {
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x05070a);
-    this.scene.fog = new THREE.FogExp2(0x05070a, 0.022);
-
-    // Custom atmospheric twilight + warm skylight PMREM environment for crisp glossy floor reflections
-    const envScene = new THREE.Scene();
-    envScene.background = new THREE.Color(0x1a2636);
-    const envPanelMats: THREE.Material[] = [];
-    const envPanelGeos: THREE.BufferGeometry[] = [];
-    const addEnvPanel = (
-      w: number,
-      h: number,
-      x: number,
-      y: number,
-      z: number,
-      rx: number,
-      ry: number,
-      color: number,
-      intensity: number,
-    ) => {
-      const geo = new THREE.PlaneGeometry(w, h);
-      const mat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(color).multiplyScalar(intensity),
-        side: THREE.DoubleSide,
-      });
-      const m = new THREE.Mesh(geo, mat);
-      m.position.set(x, y, z);
-      m.rotation.set(rx, ry, 0);
-      envScene.add(m);
-      envPanelGeos.push(geo);
-      envPanelMats.push(mat);
-    };
-    // Cool moonlit window horizon panels
-    addEnvPanel(14, 6, 0, 2, -12, 0, 0, 0x98b7db, 0.9);
-    addEnvPanel(14, 6, -12, 2, 0, 0, Math.PI / 2, 0x8aa8ce, 0.8);
-    addEnvPanel(14, 6, 12, 2, 0, 0, -Math.PI / 2, 0x8aa8ce, 0.75);
-    // Warm overhead skylight / chandelier highlight panel
-    addEnvPanel(7, 7, 0, 10, 0, Math.PI / 2, 0, 0xffe0aa, 1.35);
-    // Warm golden-oak floor bounce below
-    addEnvPanel(24, 24, 0, -4, 0, -Math.PI / 2, 0, 0x4b2b10, 0.5);
-
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(envScene, 0.03).texture;
-    pmrem.dispose();
-    envPanelGeos.forEach((g) => g.dispose());
-    envPanelMats.forEach((m) => m.dispose());
+    this.scene.background = new THREE.Color(0x020305);
+    this.scene.fog = new THREE.FogExp2(0x020305, 0.026);
+    // No image-based ambient light: unlit rooms must remain genuinely black.
+    // All illumination comes from the flashlight or visibility-tested local
+    // practical/window sources in the architectural raycast shader.
+    this.scene.environment = null;
 
     this.camera = new THREE.PerspectiveCamera(68, width / height, 0.08, 90);
     this.scene.add(this.camera);
 
     // Viewmodel anchor attached to camera
     this.viewmodelGroup.position.set(0.28, -0.24, -0.45);
+    this.viewmodelGroup.userData.volumetricShadowExclude = true;
     this.camera.add(this.viewmodelGroup);
 
-    // Flashlight Spotlight attached to camera (casts dynamic 1024px GPU shadows + volumetric beam)
-    this.flashlight = new THREE.SpotLight(0xfff1d6, 3.6, 18, 0.45, 0.62, 1.35);
+    // Flashlight Spotlight attached to camera (dynamic GPU shadows + a faint volumetric shaft).
+    this.flashlight = new THREE.SpotLight(0xfff1d6, 10.5, 20, 0.43, 0.58, 1.65);
     this.flashlight.position.set(0.14, -0.06, -0.1);
     this.flashlightTarget.position.set(0, -0.04, -5);
-    if (!this.isSoftwareGl) {
-      this.flashlight.castShadow = true;
-      this.flashlight.shadow.mapSize.set(1024, 1024);
-      this.flashlight.shadow.camera.near = 0.2;
-      this.flashlight.shadow.camera.far = 18;
-      this.flashlight.shadow.bias = -0.0006;
-      this.flashlight.shadow.normalBias = 0.02;
-      this.flashlight.shadow.radius = 2.4;
-    }
+    this.flashlight.castShadow = true;
+    this.flashlight.shadow.mapSize.set(this.isSoftwareGl ? 512 : 1024, this.isSoftwareGl ? 512 : 1024);
+    this.flashlight.shadow.camera.near = 0.2;
+    this.flashlight.shadow.camera.far = 18;
+    this.flashlight.shadow.bias = -0.0012;
+    this.flashlight.shadow.normalBias = 0.035;
+    this.flashlight.shadow.radius = 2.0;
     this.camera.add(this.flashlight);
     this.camera.add(this.flashlightTarget);
     this.flashlight.target = this.flashlightTarget;
 
-    // Volumetric Ray-Traced Flashlight Shaft Cone
-    const beamLen = 11.5;
-    const beamGeo = new THREE.CylinderGeometry(0.055, 2.25, beamLen, 28, 1, true);
-    beamGeo.translate(0, -beamLen * 0.5, 0);
-    beamGeo.rotateX(Math.PI / 2);
-    const beamMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uShaderTime: this.shaderTimeUniform,
-        uFlashPos: this.flashUniforms.uFlashPos,
-        uFlashDir: this.flashUniforms.uFlashDir,
-        uFlashActive: this.flashUniforms.uFlashActive,
-        uFlashMaxDist: this.flashUniforms.uFlashMaxDist,
-      },
-      vertexShader: `
-        varying vec3 vWorldPos;
-        varying vec3 vViewNorm;
-        varying vec3 vViewDir;
-        varying vec2 vUv;
-        void main() {
-          vUv = uv;
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
-          vec4 mv = viewMatrix * wp;
-          vViewDir = normalize(-mv.xyz);
-          vViewNorm = normalize(normalMatrix * normal);
-          gl_Position = projectionMatrix * mv;
-        }
-      `,
-      fragmentShader: `
-        uniform float uShaderTime;
-        uniform vec3 uFlashPos;
-        uniform vec3 uFlashDir;
-        uniform float uFlashActive;
-        uniform float uFlashMaxDist;
-        varying vec3 vWorldPos;
-        varying vec3 vViewNorm;
-        varying vec3 vViewDir;
-        varying vec2 vUv;
-        void main() {
-          float rayDist = max(0.0, dot(vWorldPos - uFlashPos, uFlashDir));
-          float along = clamp(rayDist / 11.5, 0.0, 1.0);
-          float nearFade = smoothstep(0.18, 0.9, rayDist);
-          float farFade = pow(1.0 - along, 1.45);
-          float occlFade = 1.0 - smoothstep(uFlashMaxDist - 0.55, uFlashMaxDist + 0.12, rayDist);
-          float edgeSoft = pow(max(dot(normalize(vViewNorm), normalize(vViewDir)), 0.0), 1.45);
-          float dustVeins = 0.68
-            + 0.18 * sin(vUv.x * 31.4159 + uShaderTime * 0.65 + rayDist * 1.4)
-            + 0.14 * cos(vWorldPos.y * 4.5 - uShaderTime * 0.5 + vWorldPos.x * 3.0);
-          float alpha = nearFade * farFade * occlFade * edgeSoft * dustVeins * 0.105 * uFlashActive;
-          if (alpha <= 0.002) discard;
-          vec3 beamTint = mix(vec3(1.0, 0.94, 0.8), vec3(0.88, 0.78, 0.62), along);
-          gl_FragColor = vec4(beamTint, alpha);
-        }
-      `,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      side: THREE.FrontSide,
-    });
-    this.flashBeamMesh = new THREE.Mesh(beamGeo, beamMat);
-    this.flashBeamMesh.position.set(0.14, -0.06, -0.14);
-    this.flashBeamMesh.quaternion.setFromUnitVectors(
-      new THREE.Vector3(0, 0, -1),
-      new THREE.Vector3(-0.14, 0.02, -4.9).normalize(),
-    );
-    this.flashBeamMesh.scale.set(1.45, 0.72, 1.0);
-    this.flashBeamMesh.renderOrder = 3;
-    this.camera.add(this.flashBeamMesh);
-
-    // High-contrast Warm/Cool Horror Manor Lighting Rig (True Dark Survival Horror)
-    const hemi = new THREE.HemisphereLight(0x203858, 0x060302, 0.015);
-    this.scene.add(hemi);
-
-    const moonKey = new THREE.DirectionalLight(0xa0c0e0, 0.02);
-    moonKey.position.set(-16, 18, -14);
-    if (!this.isSoftwareGl) {
-      moonKey.castShadow = true;
-      moonKey.shadow.mapSize.set(2048, 2048);
-      moonKey.shadow.camera.left = -18;
-      moonKey.shadow.camera.right = 18;
-      moonKey.shadow.camera.top = 18;
-      moonKey.shadow.camera.bottom = -18;
-      moonKey.shadow.bias = -0.0004;
-      moonKey.shadow.normalBias = 0.02;
-    }
-    this.scene.add(moonKey);
-
-    // Interior practical lights with tight localized falloff (zero cross-room bleed)
-    this.foyerLight = new THREE.PointLight(0xffbe70, 1.8, 9.5, 2.4);
-    this.foyerLight.position.set(0, 3.05, 5.8);
-    if (!this.isSoftwareGl) {
-      this.foyerLight.castShadow = true;
-      this.foyerLight.shadow.mapSize.set(512, 512);
-      this.foyerLight.shadow.camera.near = 0.35;
-      this.foyerLight.shadow.camera.far = 10;
-      this.foyerLight.shadow.bias = -0.0012;
-      this.foyerLight.shadow.normalBias = 0.02;
-    }
-    this.scene.add(this.foyerLight);
-
-    const upperLight = new THREE.PointLight(0xb5c9eb, 1.2, 9.0, 2.4);
-    upperLight.position.set(0, 6.5, -1.5);
-    this.scene.add(upperLight);
-
-    this.emberLight = new THREE.PointLight(0xff7d38, 2.2, 7.5, 2.4);
-    this.emberLight.position.set(-10.1, 0.6, -3.0);
-    this.scene.add(this.emberLight);
+    // Local practicals and window portals are evaluated by RaycastLighting.
+    // Keeping them out of the generic light stack avoids unscaled ambient
+    // illumination and costly cube-shadow leaks between rooms.
 
     this.textures = createHouseTextures(this.renderer.capabilities.getMaxAnisotropy());
 
-    // GPU Shader-Pack Bloom + Cinematic Halation / Split-Tone Grading (bypassed on SwiftShader)
+    // HDR beauty buffer. Volumetrics render their own portable packed-depth prepass.
+    const sceneTarget = new THREE.WebGLRenderTarget(width, height, {
+      type: THREE.HalfFloatType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.composer = new EffectComposer(this.renderer, sceneTarget);
+    this.composer.setSize(width, height);
+    this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+    this.volumetricPass = new VolumetricPass(this.camera, this.scene, this.isSoftwareGl);
+    this.composer.addPass(this.volumetricPass);
+
     if (!this.isSoftwareGl) {
-      this.composer = new EffectComposer(this.renderer);
-      this.composer.addPass(new RenderPass(this.scene, this.camera));
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(width, height),
-        0.42,
-        0.58,
-        0.82,
+        0.3,
+        0.52,
+        1.05,
       );
       this.composer.addPass(this.bloomPass);
       this.gradePass = new ShaderPass({
@@ -528,11 +421,9 @@ export class HouseEngine {
             vec4 tex = texture2D(tDiffuse, vUv);
             vec3 col = tex.rgb;
             float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-            // Subtle warm halation in highlights + cool nocturnal depth in shadows
             vec3 shadowTint = vec3(0.95, 0.98, 1.05);
             vec3 warmTint = vec3(1.04, 1.01, 0.96);
             col *= mix(shadowTint, warmTint, smoothstep(0.08, 0.72, luma));
-            // Gentle atmospheric vignette
             vec2 d = vUv - 0.5;
             float vig = smoothstep(0.86, 0.28, dot(d, d) * 1.45);
             col *= mix(0.80, 1.0, vig);
@@ -541,8 +432,8 @@ export class HouseEngine {
         `,
       });
       this.composer.addPass(this.gradePass);
-      this.composer.addPass(new OutputPass());
     }
+    this.composer.addPass(new OutputPass());
   }
 
   /**
@@ -558,7 +449,10 @@ export class HouseEngine {
   ): void {
     const timeU = this.shaderTimeUniform;
     const fu = this.flashUniforms;
-    const hasHeight = Boolean(reliefOpts?.heightMap && (reliefOpts.parallaxDepth ?? 0) > 0);
+    // Screen-space parallax displaces floor texture lookups by view angle. On
+    // horizontal planes that creates crawling, lighting-shaped bands and false
+    // depth cues, so relief mapping is retained for vertical surfaces only.
+    const hasHeight = mode === 'wall' && Boolean(reliefOpts?.heightMap && (reliefOpts.parallaxDepth ?? 0) > 0);
     const pDepth = hasHeight ? (reliefOpts?.parallaxDepth ?? 0) : 0;
     const pomSteps = this.isSoftwareGl ? 2.0 : 5.0;
     mat.customProgramCacheKey = () =>
@@ -698,16 +592,6 @@ export class HouseEngine {
 
           outgoingLight += rtReflect * spFresnel * spGloss * uReflectStrength;
 
-          // Grazing Specular Glint from Ray-Traced Flashlight Cone on Polished Floors
-          vec3 spToFrag = vSpWorldPos - uFlashPos;
-          float spFlashD = length(spToFrag);
-          vec3 spToFragDir = spToFrag / max(spFlashD, 0.001);
-          float spFlashCone = smoothstep(uFlashCosOuter, uFlashCosInner, dot(spToFragDir, uFlashDir));
-          float spFlashOcc = 1.0 - smoothstep(uFlashMaxDist - 0.35, uFlashMaxDist + 0.95, spFlashD);
-          float spFlashAtten = spFlashCone * spFlashOcc * uFlashActive / (1.0 + spFlashD * spFlashD * 0.085);
-          vec3 spFlashHalf = normalize(-spToFragDir + spV);
-          float spFlashSpec = pow(max(dot(spN, spFlashHalf), 0.0), mix(44.0, 12.0, roughnessFactor));
-          outgoingLight += vec3(1.18, 1.0, 0.76) * spFlashSpec * spFresnel * spGloss * spFlashAtten * 0.42 * uReflectStrength;
           `
           : '';
 
@@ -841,68 +725,87 @@ export class HouseEngine {
         .replace(
           '#include <opaque_fragment>',
           `
-          // Architectural Crevice / Corner Ambient Occlusion
+          // Architectural crevice occlusion only; no unoccluded ambient GI.
           float spDistWallX = min(abs(abs(vSpWorldPos.x) - 4.0), abs(abs(vSpWorldPos.x) - 11.0));
           float spDistWallZ = min(abs(vSpWorldPos.z + 8.0), min(abs(vSpWorldPos.z - 12.0), abs(vSpWorldPos.z - 2.0)));
           float spDistCorner = min(spDistWallX, spDistWallZ);
           float spHeightFloor = min(abs(vSpWorldPos.y), min(abs(vSpWorldPos.y - 3.6), abs(vSpWorldPos.y - 7.1)));
           float spCreviceAo = mix(0.66, 1.0, smoothstep(0.0, 0.55, spDistCorner + spHeightFloor * 0.85));
           outgoingLight *= spCreviceAo;
-
-          // Multi-Bounce Global Illumination (Room-Gated Fireplace + Chandelier + Cool Moonlight Spill + Flashlight Bounce)
-          vec3 spGi = vec3(0.0);
-          float giCentralX = smoothstep(-4.04, -3.94, vSpWorldPos.x) * (1.0 - smoothstep(3.94, 4.04, vSpWorldPos.x));
-
-          float dFire = length(vSpWorldPos - vec3(-10.1, 0.7, -3.0));
-          float fireArchSpill = smoothstep(-3.8, -3.5, vSpWorldPos.z) * (1.0 - smoothstep(-1.9, -1.6, vSpWorldPos.z));
-          float fireXMask = mix(1.0 - smoothstep(-4.04, -3.94, vSpWorldPos.x), 1.0 - smoothstep(-3.4, -2.2, vSpWorldPos.x), fireArchSpill);
-          float fireMask = step(vSpWorldPos.y, 3.45) * (1.0 - smoothstep(1.94, 2.04, vSpWorldPos.z)) * fireXMask;
-          float fireFlicker = 0.92 + 0.08 * sin(uShaderTime * 9.3 + cos(uShaderTime * 4.1));
-          spGi += vec3(1.05, 0.42, 0.14) * (1.2 / (1.0 + dFire * dFire * 0.18)) * fireMask * fireFlicker;
-
-          float nearWestDoor = smoothstep(4.5, 4.75, vSpWorldPos.z) * (1.0 - smoothstep(6.05, 6.3, vSpWorldPos.z));
-          float nearEastDoor = smoothstep(6.1, 6.35, vSpWorldPos.z) * (1.0 - smoothstep(7.65, 7.9, vSpWorldPos.z));
-          float chandWestGate = mix(smoothstep(-4.04, -3.94, vSpWorldPos.x), smoothstep(-5.2, -4.0, vSpWorldPos.x), nearWestDoor);
-          float chandEastGate = mix(1.0 - smoothstep(3.94, 4.04, vSpWorldPos.x), 1.0 - smoothstep(4.0, 5.2, vSpWorldPos.x), nearEastDoor);
-          float dChandGi = length(vSpWorldPos - vec3(0.0, 2.75, 5.8));
-          spGi += vec3(1.0, 0.72, 0.36) * (0.95 / (1.0 + dChandGi * dChandGi * 0.12)) * step(vSpWorldPos.y, 3.65) * chandWestGate * chandEastGate;
-
-          float dWinNorth = length(vSpWorldPos - vec3(-1.2, 1.9, -7.8));
-          spGi += vec3(0.36, 0.52, 0.78) * (0.78 / (1.0 + dWinNorth * dWinNorth * 0.16)) * giCentralX;
-
-          float dUpperSky = length(vSpWorldPos - vec3(0.2, 6.2, -1.6));
-          spGi += vec3(0.62, 0.68, 0.82) * (0.65 / (1.0 + dUpperSky * dUpperSky * 0.14)) * giCentralX * step(3.2, vSpWorldPos.y);
-
-          // Analytical Flashlight Bounce GI inside occluded beam cone
-          vec3 spGiToFrag = vSpWorldPos - uFlashPos;
-          float spGiFlashD = length(spGiToFrag);
-          float spGiCone = smoothstep(uFlashCosOuter - 0.12, uFlashCosInner, dot(spGiToFrag / max(spGiFlashD, 0.001), uFlashDir));
-          float spGiOcc = 1.0 - smoothstep(uFlashMaxDist - 0.4, uFlashMaxDist + 1.1, spGiFlashD);
-          spGi += vec3(1.08, 0.92, 0.72) * spGiCone * spGiOcc * uFlashActive * (0.88 / (1.0 + spGiFlashD * spGiFlashD * 0.1));
-
-          outgoingLight += diffuseColor.rgb * spGi * 0.24;
           outgoingLight *= (1.0 + spEdgeRim * 1.35);
           ${rtReflectBlock}
-
-          // Strict Horror Darkness Culling (Point of no seeing unless lit by flashlight, window beams, or room lights)
-          vec3 flashToFrag = vSpWorldPos - uFlashPos;
-          float flashDist = length(flashToFrag);
-          vec3 flashDirToFrag = flashToFrag / max(flashDist, 0.001);
-          float flashCone = smoothstep(uFlashCosOuter, uFlashCosInner, dot(flashDirToFrag, uFlashDir));
-          float flashOcc = 1.0 - smoothstep(uFlashMaxDist - 0.4, uFlashMaxDist + 0.6, flashDist);
-          float flashLighting = flashCone * flashOcc * uFlashActive * (6.0 / (1.0 + flashDist * flashDist * 0.08));
-
-          float windowBeam = (smoothstep(5.5, 9.0, abs(vSpWorldPos.z)) + smoothstep(8.5, 11.5, abs(vSpWorldPos.x))) * 0.55
-            + (step(3.2, vSpWorldPos.y) * smoothstep(1.0, 4.0, abs(vSpWorldPos.x))) * 0.7;
-
-          float practicalLight = length(spGi) * 2.2;
-          float totalVisibility = clamp(flashLighting + windowBeam + practicalLight + 0.015, 0.015, 4.5);
-          outgoingLight *= totalVisibility;
 
           #include <opaque_fragment>
           `,
         );
     };
+  }
+
+  private applyRaycastLightingToMaterial(
+    material: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
+  ): void {
+    if (material.userData.raycastLightingApplied) return;
+    if (material.transparent || material.opacity < 0.999) return;
+    if (material.emissive && material.emissive.getHex() !== 0x000000) return;
+
+    const previousCompile = material.onBeforeCompile;
+    const previousCacheKey = material.customProgramCacheKey;
+    material.onBeforeCompile = (shader, renderer) => {
+      previousCompile.call(material, shader, renderer);
+      Object.assign(shader.uniforms, this.raycastLighting.uniforms);
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>\n${RAYCAST_VERTEX_DECLARATIONS}`,
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>\n${RAYCAST_VERTEX_WORLD_POSITION}`,
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>\n${RAYCAST_FRAGMENT_DECLARATIONS}`,
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `${RAYCAST_FRAGMENT_LIGHTING}\n#include <opaque_fragment>`,
+        );
+    };
+    material.customProgramCacheKey = () =>
+      `${previousCacheKey.call(material)}_rt_lighting_v3`;
+    material.userData.raycastLightingApplied = true;
+    material.needsUpdate = true;
+  }
+
+  private applyRaycastLightingToObject(root: THREE.Object3D): void {
+    root.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return;
+      const materials = Array.isArray(object.material) ? object.material : [object.material];
+      for (const material of materials) {
+        if (
+          material instanceof THREE.MeshStandardMaterial ||
+          material instanceof THREE.MeshPhysicalMaterial
+        ) {
+          this.applyRaycastLightingToMaterial(material);
+        }
+      }
+    });
+  }
+
+  private applyRaycastLightingToScene(): void {
+    this.applyRaycastLightingToObject(this.scene);
+  }
+
+  private collectShadowOccluders(): void {
+    const known = new Set(this.occlusionMeshes);
+    this.scene.traverse((object) => {
+      if (!(object instanceof THREE.Mesh) || !object.castShadow) return;
+      if (object instanceof THREE.InstancedMesh) return;
+      if (known.has(object)) return;
+      this.occlusionMeshes.push(object);
+      known.add(object);
+    });
   }
 
   private buildHouseArchitecture(): void {
@@ -911,24 +814,24 @@ export class HouseEngine {
       ? new THREE.MeshStandardMaterial({
           map: this.textures.woodFloorMap,
           normalMap: this.textures.woodFloorNormal,
-          normalScale: new THREE.Vector2(0.58, 0.58),
+          normalScale: new THREE.Vector2(0.28, 0.28),
           roughnessMap: this.textures.woodFloorRough,
-          roughness: 0.72,
-          metalness: 0.04,
-          envMapIntensity: 0.68,
+          roughness: 0.9,
+          metalness: 0.01,
+          envMapIntensity: 0.32,
         })
       : new THREE.MeshPhysicalMaterial({
           map: this.textures.woodFloorMap,
           normalMap: this.textures.woodFloorNormal,
-          normalScale: new THREE.Vector2(0.65, 0.65),
+          normalScale: new THREE.Vector2(0.34, 0.34),
           roughnessMap: this.textures.woodFloorRough,
-          roughness: 0.66,
-          metalness: 0.05,
-          clearcoat: 0.36,
-          clearcoatRoughness: 0.24,
-          envMapIntensity: 0.84,
+          roughness: 0.88,
+          metalness: 0.015,
+          clearcoat: 0.06,
+          clearcoatRoughness: 0.72,
+          envMapIntensity: 0.38,
         });
-    this.applyShaderPackPBR(woodMat, 'floor', sw ? 0.36 : 0.62, {
+    this.applyShaderPackPBR(woodMat, 'floor', 0, {
       heightMap: this.textures.woodFloorHeight,
       parallaxDepth: 0.011,
     });
@@ -937,24 +840,24 @@ export class HouseEngine {
       ? new THREE.MeshStandardMaterial({
           map: this.textures.parquetFloorMap,
           normalMap: this.textures.parquetFloorNormal,
-          normalScale: new THREE.Vector2(0.62, 0.62),
+          normalScale: new THREE.Vector2(0.3, 0.3),
           roughnessMap: this.textures.parquetFloorRough,
-          roughness: 0.68,
-          metalness: 0.05,
-          envMapIntensity: 0.72,
+          roughness: 0.88,
+          metalness: 0.015,
+          envMapIntensity: 0.32,
         })
       : new THREE.MeshPhysicalMaterial({
           map: this.textures.parquetFloorMap,
           normalMap: this.textures.parquetFloorNormal,
-          normalScale: new THREE.Vector2(0.68, 0.68),
+          normalScale: new THREE.Vector2(0.34, 0.34),
           roughnessMap: this.textures.parquetFloorRough,
-          roughness: 0.62,
-          metalness: 0.06,
-          clearcoat: 0.4,
-          clearcoatRoughness: 0.22,
-          envMapIntensity: 0.88,
+          roughness: 0.86,
+          metalness: 0.02,
+          clearcoat: 0.08,
+          clearcoatRoughness: 0.68,
+          envMapIntensity: 0.36,
         });
-    this.applyShaderPackPBR(parquetMat, 'floor', sw ? 0.42 : 0.72, {
+    this.applyShaderPackPBR(parquetMat, 'floor', 0, {
       heightMap: this.textures.parquetFloorHeight,
       parallaxDepth: 0.013,
     });
@@ -962,13 +865,13 @@ export class HouseEngine {
     const atticMat = new THREE.MeshStandardMaterial({
       map: this.textures.atticPlankMap,
       normalMap: this.textures.atticPlankNormal,
-      normalScale: new THREE.Vector2(0.95, 0.95),
+      normalScale: new THREE.Vector2(0.52, 0.52),
       roughnessMap: this.textures.atticPlankRough,
-      roughness: 0.92,
-      metalness: 0.03,
-      envMapIntensity: 1.1,
+      roughness: 0.96,
+      metalness: 0.01,
+      envMapIntensity: 0.38,
     });
-    this.applyShaderPackPBR(atticMat, 'floor', sw ? 0.3 : 0.48, {
+    this.applyShaderPackPBR(atticMat, 'floor', 0, {
       heightMap: this.textures.atticPlankHeight,
       parallaxDepth: 0.024,
     });
@@ -976,13 +879,13 @@ export class HouseEngine {
     const tileMat = new THREE.MeshStandardMaterial({
       map: this.textures.tileFloorMap,
       normalMap: this.textures.tileFloorNormal,
-      normalScale: new THREE.Vector2(0.95, 0.95),
+      normalScale: new THREE.Vector2(0.45, 0.45),
       roughnessMap: this.textures.tileFloorRough,
-      roughness: 0.82,
-      metalness: 0.1,
-      envMapIntensity: 1.35,
+      roughness: 0.94,
+      metalness: 0.02,
+      envMapIntensity: 0.4,
     });
-    this.applyShaderPackPBR(tileMat, 'floor', sw ? 0.65 : 1.05, {
+    this.applyShaderPackPBR(tileMat, 'floor', 0, {
       heightMap: this.textures.tileFloorHeight,
       parallaxDepth: 0.02,
     });
@@ -1090,7 +993,7 @@ export class HouseEngine {
       roughness: 0.96,
       metalness: 0.02,
     });
-    this.applyShaderPackPBR(rugMat, 'floor', sw ? 0.06 : 0.1, {
+    this.applyShaderPackPBR(rugMat, 'floor', 0, {
       heightMap: this.textures.persianRugHeight,
       parallaxDepth: 0.014,
     });
@@ -1103,7 +1006,7 @@ export class HouseEngine {
       roughness: 0.95,
       metalness: 0.03,
     });
-    this.applyShaderPackPBR(damaskRugMat, 'floor', sw ? 0.06 : 0.1, {
+    this.applyShaderPackPBR(damaskRugMat, 'floor', 0, {
       heightMap: this.textures.velvetDamaskHeight,
       parallaxDepth: 0.012,
     });
@@ -1133,21 +1036,36 @@ export class HouseEngine {
       uv.needsUpdate = true;
     };
 
-    // Ground Floor Slab
-    const gFloor = new THREE.Mesh(new THREE.BoxGeometry(22.4, 0.2, 20.4), woodMat);
-    gFloor.position.set(0, -0.1, 2.0);
-    gFloor.receiveShadow = true;
-    this.scene.add(gFloor);
-    this.occlusionMeshes.push(gFloor);
+    // Ground floor slab is split around the cellar stair opening, eliminating
+    // coplanar floor surfaces that used to shimmer through the light beams.
+    const addGroundSlabPiece = (width: number, depth: number, x: number, z: number) => {
+      const piece = new THREE.Mesh(new THREE.BoxGeometry(width, 0.2, depth), woodMat);
+      piece.position.set(x, -0.1, z);
+      piece.receiveShadow = true;
+      this.scene.add(piece);
+      this.occlusionMeshes.push(piece);
+    };
+    addGroundSlabPiece(12.95, 20.4, -4.725, 2.0);
+    addGroundSlabPiece(7.55, 20.4, 7.425, 2.0);
+    addGroundSlabPiece(1.9, 2.8, 2.7, -6.8);
+    addGroundSlabPiece(1.9, 14.4, 2.7, 5.0);
 
-    // Foyer Herringbone Parquet Tile Map Overlay (offset +0.015 on Y)
-    const fParquet = new THREE.Mesh(new THREE.PlaneGeometry(7.9, 19.8), parquetMat);
-    fParquet.rotation.x = -Math.PI / 2;
-    fParquet.position.set(0, 0.015, 2.0);
-    fParquet.receiveShadow = true;
-    this.scene.add(fParquet);
+    // Foyer herringbone parquet is cut to match the cellar opening beneath the
+    // grand staircase, so no surface can shimmer across the stairwell void.
+    const addParquetPatch = (width: number, depth: number, x: number, z: number) => {
+      const patch = new THREE.Mesh(new THREE.PlaneGeometry(width, depth), parquetMat);
+      patch.rotation.x = -Math.PI / 2;
+      patch.position.set(x, 0.015, z);
+      patch.receiveShadow = true;
+      this.scene.add(patch);
+    };
+    addParquetPatch(5.7, 19.8, -1.1, 2.0);
+    addParquetPatch(0.3, 19.8, 3.8, 2.0);
+    addParquetPatch(1.9, 2.5, 2.7, -6.65);
+    addParquetPatch(1.9, 14.1, 2.7, 4.85);
 
-    // Kitchen Checkered Slate Tile Map Overlay (offset +0.02 on Y)
+    // Kitchen slate remains a single level surface; the cellar hatch is under
+    // the main flight, not in the kitchen.
     const kTile = new THREE.Mesh(new THREE.PlaneGeometry(7.0, 10.0), tileMat);
     kTile.rotation.x = -Math.PI / 2;
     kTile.position.set(7.5, 0.02, 7.0);
@@ -1245,19 +1163,6 @@ export class HouseEngine {
     }
     this.scene.add(foyerCoffer);
 
-    // Skylight pool falling on Upper Gallery & Foyer Parquet
-    const skylightPoolMat = new THREE.MeshBasicMaterial({
-      map: this.textures.lightPoolMap,
-      transparent: true,
-      opacity: 0.52,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    const foyerSkylightPool = new THREE.Mesh(new THREE.PlaneGeometry(3.8, 4.4), skylightPoolMat);
-    foyerSkylightPool.rotation.x = -Math.PI / 2;
-    foyerSkylightPool.position.set(-0.5, 0.022, 3.0);
-    this.scene.add(foyerSkylightPool);
-
     // Grand Staircase Steps + Carpet Runner Treads (14 steps from Z=1.5 to Z=-5.5)
     const stepCount = 14;
     const stairDepth = (STAIR_ZONE.bottomZ - STAIR_ZONE.topZ) / stepCount;
@@ -1276,20 +1181,162 @@ export class HouseEngine {
       this.scene.add(step, treadRunner);
     }
 
-    // Glazed Window Cutouts for Exterior Walls (visual openings match HOUSE_WALLS AABBs)
-    interface WindowCutout {
-      a0: number;
-      a1: number;
-      y0: number;
-      y1: number;
-      inwardX: number;
-      inwardZ: number;
+    // A separate, properly enclosed stairwell descends from the kitchen into
+    // a furnished cellar. The ground slab and slate above are cut to the same
+    // footprint, so the treads never z-fight or appear to phase through light.
+    const cellarSteps = 14;
+    const cellarDepth = (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ) / cellarSteps;
+    const cellarRise = -FLOOR_B1_Y / cellarSteps;
+    const cellarStepGeo = new THREE.BoxGeometry(1.3, 0.09, cellarDepth + 0.025);
+    const cellarRunnerGeo = new THREE.BoxGeometry(0.96, 0.014, cellarDepth + 0.03);
+    for (let i = 0; i < cellarSteps; i++) {
+      const z = BASEMENT_STAIR_ZONE.topZ - (i + 0.5) * cellarDepth;
+      const treadY = -(i + 0.5) * cellarRise;
+      const tread = new THREE.Mesh(cellarStepGeo, darkWoodMat);
+      tread.position.set(2.7, treadY - 0.045, z);
+      tread.castShadow = true;
+      tread.receiveShadow = true;
+      const runner = new THREE.Mesh(cellarRunnerGeo, runnerMat);
+      runner.position.set(2.7, treadY + 0.01, z);
+      runner.receiveShadow = true;
+      this.scene.add(tread, runner);
     }
+
+    const railMat = new THREE.MeshStandardMaterial({ map: this.textures.wroughtIronMap, roughness: 0.58, metalness: 0.7 });
+    const cellarRailTopZ = BASEMENT_STAIR_ZONE.topZ - 0.8;
+    const cellarRailTopY = FLOOR_B1_Y *
+      (BASEMENT_STAIR_ZONE.topZ - cellarRailTopZ) /
+      (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ) + 0.92;
+    const cellarRailBottomY = FLOOR_B1_Y + 0.92;
+    const railVerticalSpan = cellarRailTopY - cellarRailBottomY;
+    const railDepthSpan = cellarRailTopZ - BASEMENT_STAIR_ZONE.bottomZ;
+    const railLength = Math.hypot(railDepthSpan, railVerticalSpan);
+    for (const railX of [1.9, 3.5]) {
+      const handrail = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.075, railLength), railMat);
+      handrail.position.set(
+        railX,
+        (cellarRailTopY + cellarRailBottomY) * 0.5,
+        (cellarRailTopZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5,
+      );
+      handrail.rotation.x = -Math.atan2(railVerticalSpan, railDepthSpan);
+      handrail.castShadow = true;
+      this.scene.add(handrail);
+      for (let i = 0; i <= 6; i++) {
+        const t = i / 6;
+        const z = cellarRailTopZ + (BASEMENT_STAIR_ZONE.bottomZ - cellarRailTopZ) * t;
+        const y = cellarRailTopY + (cellarRailBottomY - cellarRailTopY) * t - 0.45;
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.9, 0.055), railMat);
+        post.position.set(railX, y, z);
+        post.castShadow = true;
+        this.scene.add(post);
+      }
+    }
+
+    // Cellar floor and old-world furnishings: stone, damp plaster, dark oak,
+    // rusted iron, storage casks, a workbench and a coal boiler.
+    const cellarFloor = new THREE.Mesh(new THREE.BoxGeometry(8.82, 0.18, 17.34), tileMat);
+    cellarFloor.position.set(6.21, FLOOR_B1_Y - 0.09, 3.15);
+    cellarFloor.receiveShadow = true;
+    this.scene.add(cellarFloor);
+    this.occlusionMeshes.push(cellarFloor);
+
+    const cellarLampMetal = new THREE.MeshStandardMaterial({ color: 0x342b22, roughness: 0.72, metalness: 0.58 });
+    const cellarBulbMat = new THREE.MeshStandardMaterial({
+      color: 0xffc27a,
+      emissive: new THREE.Color(0xff842f),
+      emissiveIntensity: 1.7,
+      roughness: 0.28,
+    });
+    const lampChain = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 1.38, 6), cellarLampMetal);
+    lampChain.position.set(7.8, -0.78, 7.1);
+    this.scene.add(lampChain);
+    const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.18, 0.26, 12, 1, true), cellarLampMetal);
+    shade.position.set(7.8, -1.62, 7.1);
+    this.scene.add(shade);
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), cellarBulbMat);
+    bulb.position.set(7.8, -1.82, 7.1);
+    this.scene.add(bulb);
+
+    const cellarWood = new THREE.MeshStandardMaterial({
+      map: this.textures.walnutGrainMap ?? this.textures.darkWoodMap,
+      normalMap: this.textures.walnutGrainNormal ?? this.textures.darkWoodNormal,
+      roughness: 0.88,
+      metalness: 0.04,
+      color: 0x8d7359,
+    });
+    const cellarIron = new THREE.MeshStandardMaterial({ color: 0x302d2a, metalness: 0.72, roughness: 0.72 });
+    const cellarCanvas = new THREE.MeshStandardMaterial({ color: 0x423129, roughness: 0.98 });
+    const addCellarBox = (size: [number, number, number], pos: [number, number, number], mat: THREE.Material) => {
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), mat);
+      mesh.position.set(...pos);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+      return mesh;
+    };
+    const addCask = (x: number, z: number, scale = 1) => {
+      const cask = new THREE.Mesh(new THREE.CylinderGeometry(0.34 * scale, 0.3 * scale, 0.88 * scale, 12), cellarWood);
+      cask.position.set(x, FLOOR_B1_Y + 0.44 * scale, z);
+      cask.castShadow = true;
+      cask.receiveShadow = true;
+      this.scene.add(cask);
+      for (const yOff of [-0.27, 0.27]) {
+        const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.325 * scale, 0.025 * scale, 5, 12), cellarIron);
+        hoop.rotation.x = Math.PI / 2;
+        hoop.position.set(x, FLOOR_B1_Y + 0.44 * scale + yOff * scale, z);
+        this.scene.add(hoop);
+      }
+    };
+    addCask(8.0, 3.25, 1.0);
+    addCask(8.8, 3.55, 0.88);
+    addCask(9.45, 3.28, 0.92);
+
+    // Slatted storage rack with aged parcels and jars.
+    for (const x of [4.46, 5.08]) {
+      addCellarBox([0.1, 2.0, 0.12], [x, FLOOR_B1_Y + 1.0, 4.3], cellarWood);
+    }
+    for (const y of [FLOOR_B1_Y + 0.38, FLOOR_B1_Y + 1.02, FLOOR_B1_Y + 1.68]) {
+      addCellarBox([0.72, 0.09, 0.7], [4.77, y, 4.3], cellarWood);
+    }
+    for (const [x, y] of [[4.58, -2.85], [4.82, -2.19], [4.98, -1.55], [4.96, -2.85]] as [number, number][]) {
+      const parcel = addCellarBox([0.18, 0.38, 0.36], [x, y, 4.3], cellarCanvas);
+      parcel.rotation.y = x * 0.3;
+    }
+
+    // A broad carpenter's bench and a rusted coal boiler give the cellar a lived-in purpose.
+    addCellarBox([1.8, 0.14, 0.76], [8.45, FLOOR_B1_Y + 0.92, 10.65], cellarWood);
+    for (const x of [7.68, 9.22]) {
+      for (const z of [10.38, 10.92]) addCellarBox([0.1, 0.86, 0.1], [x, FLOOR_B1_Y + 0.43, z], cellarWood);
+    }
+    addCellarBox([0.62, 0.18, 0.32], [8.45, FLOOR_B1_Y + 1.12, 10.65], cellarIron);
+    const boiler = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.56, 1.72, 16), cellarIron);
+    boiler.position.set(9.72, FLOOR_B1_Y + 0.86, 6.55);
+    boiler.castShadow = true;
+    boiler.receiveShadow = true;
+    this.scene.add(boiler);
+    const boilerCap = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.52, 0.12, 16), cellarIron);
+    boilerCap.position.set(9.72, FLOOR_B1_Y + 1.74, 6.55);
+    this.scene.add(boilerCap);
+    const flue = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.16, 1.4, 10), cellarIron);
+    flue.position.set(9.72, FLOOR_B1_Y + 2.55, 6.55);
+    this.scene.add(flue);
+    addCellarBox([0.42, 0.62, 0.08], [9.72, FLOOR_B1_Y + 0.75, 6.08], cellarIron);
+
+    const cot = addCellarBox([1.65, 0.16, 0.72], [8.75, FLOOR_B1_Y + 0.56, 8.05], cellarWood);
+    const mattress = addCellarBox([1.5, 0.19, 0.68], [8.75, FLOOR_B1_Y + 0.73, 8.05], cellarCanvas);
+    cot.castShadow = mattress.castShadow = true;
+    const cellarRug = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 2.6), rugMat);
+    cellarRug.rotation.x = -Math.PI / 2;
+    cellarRug.position.set(7.0, FLOOR_B1_Y + 0.018, 9.15);
+    cellarRug.receiveShadow = true;
+    this.scene.add(cellarRug);
+
+    // Glazed Window Cutouts for Exterior Walls (shared with the raycast portals).
     const glassMat = sw
       ? new THREE.MeshStandardMaterial({
           map: this.textures.windowGlassMap,
           transparent: true,
-          opacity: 0.42,
+          opacity: 0.34,
           roughness: 0.12,
           metalness: 0.08,
           side: THREE.DoubleSide,
@@ -1298,57 +1345,20 @@ export class HouseEngine {
       : new THREE.MeshPhysicalMaterial({
           map: this.textures.windowGlassMap,
           transparent: true,
-          opacity: 0.44,
+          opacity: 0.36,
           roughness: 0.08,
           metalness: 0.05,
           clearcoat: 1.0,
           clearcoatRoughness: 0.05,
           side: THREE.DoubleSide,
           depthWrite: false,
-          envMapIntensity: 1.6,
+          envMapIntensity: 0.0,
         });
-    const shaftMat = new THREE.MeshBasicMaterial({
-      map: this.textures.lightShaftMap,
-      transparent: true,
-      opacity: 0.58,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const floorPoolMat = new THREE.MeshBasicMaterial({
-      map: this.textures.lightPoolMap,
-      transparent: true,
-      opacity: 0.52,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
 
-    const exteriorWindows: Record<string, WindowCutout[]> = {
-      ext_north: [
-        { a0: -9.4, a1: -5.8, y0: 0.95, y1: 2.85, inwardX: 0, inwardZ: 1 },
-        { a0: -3.2, a1: 0.8, y0: 0.85, y1: 3.0, inwardX: 0, inwardZ: 1 },
-        { a0: 6.4, a1: 9.8, y0: 0.95, y1: 2.85, inwardX: 0, inwardZ: 1 },
-        { a0: -9.0, a1: -5.4, y0: 4.55, y1: 6.45, inwardX: 0, inwardZ: 1 },
-        { a0: 5.8, a1: 9.6, y0: 4.55, y1: 6.45, inwardX: 0, inwardZ: 1 },
-      ],
-      ext_west: [
-        { a0: 3.6, a1: 7.6, y0: 0.95, y1: 2.85, inwardX: 1, inwardZ: 0 },
-        { a0: 0.2, a1: 4.4, y0: 4.55, y1: 6.45, inwardX: 1, inwardZ: 0 },
-      ],
-      ext_east: [
-        { a0: 6.6, a1: 9.4, y0: 0.95, y1: 2.85, inwardX: -1, inwardZ: 0 },
-        { a0: 4.2, a1: 8.6, y0: 4.55, y1: 6.45, inwardX: -1, inwardZ: 0 },
-      ],
-      ext_south_w: [
-        { a0: -3.2, a1: -1.4, y0: 0.95, y1: 2.8, inwardX: 0, inwardZ: -1 },
-      ],
-      ext_south_e: [
-        { a0: 1.4, a1: 3.2, y0: 0.95, y1: 2.8, inwardX: 0, inwardZ: -1 },
-      ],
-      ext_south_upper: [
-        { a0: -2.6, a1: 2.6, y0: 4.55, y1: 6.45, inwardX: 0, inwardZ: -1 },
-      ],
-    };
+    const exteriorWindows: Record<string, typeof HOUSE_WINDOWS> = {};
+    for (const win of HOUSE_WINDOWS) {
+      (exteriorWindows[win.wallId] ??= []).push(win);
+    }
 
     const addBox = (
       x0: number,
@@ -1414,7 +1424,8 @@ export class HouseEngine {
     };
 
     const getWallUpperMaterial = (wallId: string): THREE.Material => {
-      if (wallId === 'g_stair_wall' || wallId === 'u_east_s' || wallId === 'u_east_n') {
+      if (wallId.startsWith('b_cellar_') || wallId.startsWith('g_stair_wall_')) return decayedWallMat;
+      if (wallId === 'u_east_s' || wallId === 'u_east_n') {
         return decayedWallMat;
       }
       if (
@@ -1443,8 +1454,8 @@ export class HouseEngine {
       if (!cutouts || cutouts.length === 0) {
         if (w.material === 'railing') {
           addBox(w.minX, w.maxX, w.minY, w.maxY, w.minZ, w.maxZ, darkWoodMat, 1.4, 1.4);
-        } else if (w.id === 'g_stair_wall') {
-          // Staircase divider wall: full-height Heavily Decayed plaster + slim dark oak baseboard
+        } else if (w.id.startsWith('g_stair_wall_')) {
+          // Decayed stairwell stringers frame the hinged cellar entrance.
           addBox(w.minX, w.maxX, 0, 0.14, w.minZ, w.maxZ, darkWoodMat, 1.4, 0.2);
           addBox(w.minX, w.maxX, 0.14, w.maxY, w.minZ, w.maxZ, decayedWallMat, 3.36, 3.36);
         } else if (w.floor === 'both') {
@@ -1533,9 +1544,10 @@ export class HouseEngine {
           emitWallBox(s0, s0 + frameThick, win.y0, win.y1, darkWoodMat);
           emitWallBox(s1 - frameThick, s1, win.y0, win.y1, darkWoodMat);
 
-          // Center vertical + horizontal mullions
+          // Two columns x three rows: six distinct panes and volumetric shafts.
           emitWallBox(aMid - 0.03, aMid + 0.03, win.y0, win.y1, darkWoodMat);
-          emitWallBox(s0, s1, yMid - 0.025, yMid + 0.025, darkWoodMat);
+          emitWallBox(s0, s1, yMid - bayH / 6 - 0.025, yMid - bayH / 6 + 0.025, darkWoodMat);
+          emitWallBox(s0, s1, yMid + bayH / 6 - 0.025, yMid + bayH / 6 + 0.025, darkWoodMat);
 
           // Translucent streaked glass pane
           const glass = new THREE.Mesh(
@@ -1549,39 +1561,6 @@ export class HouseEngine {
             glass.position.set(tMid, yMid, aMid);
           }
           this.scene.add(glass);
-
-          // Volumetric moonlight / twilight shaft & interior floor light pool
-          const floorY = win.y0 > 3.0 ? FLOOR_1_Y : FLOOR_0_Y;
-          const poolDist = 2.6;
-          const poolX = spanAlongX ? aMid + win.inwardX * poolDist : tMid + win.inwardX * poolDist;
-          const poolZ = spanAlongX ? tMid + win.inwardZ * poolDist : aMid + win.inwardZ * poolDist;
-          const pool = new THREE.Mesh(
-            new THREE.PlaneGeometry(bayW * 1.15, 3.2),
-            floorPoolMat,
-          );
-          pool.rotation.x = -Math.PI / 2;
-          if (!spanAlongX) pool.rotation.z = Math.PI / 2;
-          pool.position.set(poolX, floorY + 0.026, poolZ);
-          this.scene.add(pool);
-
-          if (!sw) {
-            const shaft = new THREE.Mesh(
-              new THREE.PlaneGeometry(bayW * 0.92, 3.4),
-              shaftMat,
-            );
-            shaft.position.set(
-              spanAlongX ? aMid + win.inwardX * 1.35 : tMid + win.inwardX * 1.35,
-              (win.y0 + floorY) * 0.5 + 0.55,
-              spanAlongX ? tMid + win.inwardZ * 1.35 : aMid + win.inwardZ * 1.35,
-            );
-            if (spanAlongX) {
-              shaft.rotation.x = win.inwardZ > 0 ? 0.56 : -0.56;
-            } else {
-              shaft.rotation.y = Math.PI / 2;
-              shaft.rotation.x = win.inwardX > 0 ? 0.56 : -0.56;
-            }
-            this.scene.add(shaft);
-          }
 
           curY = win.y1;
         }
@@ -1859,7 +1838,7 @@ export class HouseEngine {
     this.scene.add(clock.group);
 
     const armchair = buildArmchair(this.textures);
-    armchair.position.set(-8.3, 0, -2.8);
+    armchair.position.set(-8.8, 0, -2.8);
     armchair.rotation.y = -Math.PI * 0.62;
     this.scene.add(armchair);
 
@@ -1880,7 +1859,7 @@ export class HouseEngine {
 
     // Dining Table (Ground Floor East)
     const tableGroup = new THREE.Group();
-    tableGroup.position.set(7.4, 0, 7.6);
+    tableGroup.position.set(8.8, 0, 8.8);
     const tableTop = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.1, 2.6), darkWoodMat);
     tableTop.position.y = 0.8;
     tableTop.castShadow = true;
@@ -1920,7 +1899,7 @@ export class HouseEngine {
     // Beeswax Candle Clusters on Tables & Parlor Mantle
     const candleClusterSpots: [number, number, number][] = [
       [2.32, 0.82, 10.6],
-      [7.4, 0.85, 7.6],
+      [8.8, 0.85, 8.8],
       [-10.42, 1.73, -3.0],
       [-6.0, FLOOR_1_Y + 0.82, -6.5],
     ];
@@ -2153,6 +2132,7 @@ export class HouseEngine {
     containerId?: string,
   ): ActivePickupInstance {
     const mesh = buildItemMesh(itemId, this.textures);
+    this.applyRaycastLightingToObject(mesh);
     mesh.position.set(x, y, z);
     parent.add(mesh);
 
@@ -2223,6 +2203,8 @@ export class HouseEngine {
       }
     }
 
+    this.volumetricPass?.invalidateShadows();
+
     // Reset containers & place initial items inside
     for (const cr of this.containers) {
       cr.opened = false;
@@ -2255,6 +2237,8 @@ export class HouseEngine {
     this.stamina = 100;
     this.crouching = false;
     this.hidingSpot = null;
+    this.hidingCameraLocalX = 0;
+    this.hidingCameraLocalZ = 0;
     this.trappedTimer = 0;
     this.currentEyeHeight = PLAYER_EYE_STAND;
     this.latestNoise = null;
@@ -2406,6 +2390,7 @@ export class HouseEngine {
     }
     if (held) {
       const m = buildItemMesh(held, this.textures);
+      this.applyRaycastLightingToObject(m);
       m.scale.setScalar(0.85);
       m.rotation.set(0.2, -0.5, 0.1);
       this.viewmodelGroup.add(m);
@@ -2645,6 +2630,7 @@ export class HouseEngine {
     this.refreshViewmodel();
 
     const mesh = buildItemMesh(held, this.textures);
+    this.applyRaycastLightingToObject(mesh);
     const dirX = -Math.sin(this.yaw) * Math.cos(this.pitch);
     const dirY = Math.sin(this.pitch) + 0.22;
     const dirZ = -Math.cos(this.yaw) * Math.cos(this.pitch);
@@ -2680,6 +2666,10 @@ export class HouseEngine {
       this.py = exit.exitY;
       this.pz = exit.exitZ;
       this.hidingSpot = null;
+      this.hidingCameraLocalX = 0;
+      this.hidingCameraLocalZ = 0;
+      this.virtualStrafe = 0;
+      this.virtualForward = 0;
       this.crouching = false;
       this.showToast('Stepped out of hiding');
       this.emitHud();
@@ -2718,6 +2708,11 @@ export class HouseEngine {
       this.px = target.spot.def.hideX;
       this.py = target.spot.def.floor === 1 ? FLOOR_1_Y : 0;
       this.pz = target.spot.def.hideZ;
+      this.hidingCameraLocalX = 0;
+      this.hidingCameraLocalZ = 0;
+      this.virtualStrafe = 0;
+      this.virtualForward = 0;
+      this.currentEyeHeight = target.spot.def.hideY - target.spot.def.y;
       this.crouching = true;
       if (target.spot.doorL) target.spot.doorL.rotation.y = -0.35;
       if (target.spot.doorR) target.spot.doorR.rotation.y = 0.35;
@@ -2922,7 +2917,7 @@ export class HouseEngine {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     gl.flush();
-    const waitMs = this.keysHeld.size > 0 ? 140 : 420;
+    const waitMs = this.keysHeld.size > 0 ? 140 : 300;
     let polls = 0;
     const poll = () => {
       if (this.disposed) return;
@@ -2947,7 +2942,7 @@ export class HouseEngine {
     const now = performance.now();
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
-    const dt = Math.min(Math.max(rawDt, 0.001), this.isSoftwareGl ? 0.1 : 0.05);
+    const dt = Math.min(Math.max(rawDt, 0.001), this.isSoftwareGl ? 0.2 : 0.05);
 
     this.updateTimersAndEffects(dt);
 
@@ -2970,7 +2965,16 @@ export class HouseEngine {
     this.updateFlashlightRay(dt);
     this.updateParticles(dt);
     this.updateAmbientProps(now / 1000);
-    if (this.composer && !this.isSoftwareGl) {
+    this.raycastLighting.updateDoors(this.doors.map((door) => door.collision));
+    this.raycastLighting.updateFlicker(now / 1000);
+    this.volumetricPass?.setTime(now / 1000);
+    this.volumetricPass?.setFlashlight(
+      this.flashUniforms.uFlashPos.value,
+      this.flashUniforms.uFlashDir.value,
+      this.flashUniforms.uFlashActive.value,
+      this.flashUniforms.uFlashMaxDist.value,
+    );
+    if (this.composer) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -3009,7 +3013,7 @@ export class HouseEngine {
     );
     _vec3.set(0.4, 2.25, -1.2);
     this.camera.lookAt(_vec3);
-    this.flashlight.intensity = 0.75;
+    this.flashlight.intensity = 2.4;
     // Granny slowly stalks across the dimly lit Foyer corridor in the title background
     this.grannyAI.x = -0.55 + Math.sin(t * 1.9) * 1.15;
     this.grannyAI.y = FLOOR_0_Y;
@@ -3017,6 +3021,44 @@ export class HouseEngine {
     this.grannyAI.yaw = Math.cos(t * 1.9) > 0 ? Math.PI * 0.42 : -Math.PI * 0.42;
     this.grannyAI.walkDistance += dt * 1.3;
     this.syncGrannyTransform(dt);
+  }
+
+  private updateHidingCamera(dt: number): void {
+    const spot = this.hidingSpot;
+    if (!spot || spot.def.kind !== 'bed') return;
+
+    let forward = this.virtualForward;
+    let strafe = this.virtualStrafe;
+    if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) forward += 1;
+    if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) forward -= 1;
+    if (this.keysHeld.has('KeyA')) strafe -= 1;
+    if (this.keysHeld.has('KeyD')) strafe += 1;
+
+    const inputLength = Math.hypot(forward, strafe);
+    if (inputLength < 0.01) return;
+    const normalizedForward = forward / Math.max(1, inputLength);
+    const normalizedStrafe = strafe / Math.max(1, inputLength);
+    const sinYaw = Math.sin(this.yaw);
+    const cosYaw = Math.cos(this.yaw);
+    const worldDx = (-sinYaw * normalizedForward + cosYaw * normalizedStrafe)
+      * BED_PEEK_MOVE_SPEED * dt;
+    const worldDz = (-cosYaw * normalizedForward - sinYaw * normalizedStrafe)
+      * BED_PEEK_MOVE_SPEED * dt;
+
+    const cosBed = Math.cos(spot.def.rotY);
+    const sinBed = Math.sin(spot.def.rotY);
+    const localDx = cosBed * worldDx - sinBed * worldDz;
+    const localDz = sinBed * worldDx + cosBed * worldDz;
+    this.hidingCameraLocalX = THREE.MathUtils.clamp(
+      this.hidingCameraLocalX + localDx,
+      -BED_PEEK_HALF_WIDTH,
+      BED_PEEK_HALF_WIDTH,
+    );
+    this.hidingCameraLocalZ = THREE.MathUtils.clamp(
+      this.hidingCameraLocalZ + localDz,
+      -BED_PEEK_HALF_LENGTH,
+      BED_PEEK_HALF_LENGTH,
+    );
   }
 
   private updatePlayer(dt: number): void {
@@ -3035,7 +3077,8 @@ export class HouseEngine {
     }
 
     if (this.hidingSpot) {
-      // Allow subtle look around inside hiding spot
+      // Beds allow a small horizontal peek; wardrobes remain stationary.
+      this.updateHidingCamera(dt);
       this.syncCameraTransform(dt);
       return;
     }
@@ -3075,12 +3118,14 @@ export class HouseEngine {
       const vz = (-cosY * nf - sinY * ns) * moveSpeed;
 
       const doorStates = this.doors.map((d) => d.collision);
-      const resolved = resolveCircleWallCollisions(
+      const resolved = moveCircleWithCollisions(
+        this.px,
+        this.pz,
         this.px + vx * dt,
-        this.py,
         this.pz + vz * dt,
+        this.py,
         PLAYER_RADIUS,
-        HOUSE_WALLS,
+        HOUSE_COLLIDERS,
         doorStates,
       );
 
@@ -3129,7 +3174,7 @@ export class HouseEngine {
 
   private syncCameraTransform(dt: number): void {
     const targetEye = this.hidingSpot
-      ? 0
+      ? this.hidingSpot.def.hideY - this.hidingSpot.def.y
       : this.crouching
         ? PLAYER_EYE_CROUCH
         : PLAYER_EYE_STAND;
@@ -3140,32 +3185,45 @@ export class HouseEngine {
       Math.max(dt, 0.016),
     );
 
+    let cameraX = this.px;
+    let cameraZ = this.pz;
+    if (this.hidingSpot?.def.kind === 'bed') {
+      const cosBed = Math.cos(this.hidingSpot.def.rotY);
+      const sinBed = Math.sin(this.hidingSpot.def.rotY);
+      cameraX += cosBed * this.hidingCameraLocalX + sinBed * this.hidingCameraLocalZ;
+      cameraZ += -sinBed * this.hidingCameraLocalX + cosBed * this.hidingCameraLocalZ;
+    }
+
     const bobY = this.hidingSpot ? 0 : Math.sin(this.headBobPhase) * 0.045;
-    const shake = this.trauma * this.trauma;
+    const shake = this.hidingSpot ? 0 : this.trauma * this.trauma;
     const shakeX = (Math.random() - 0.5) * 0.14 * shake;
     const shakeY = (Math.random() - 0.5) * 0.14 * shake;
 
     this.camera.position.set(
-      this.px + shakeX,
+      cameraX + shakeX,
       this.py + this.currentEyeHeight + bobY + shakeY,
-      this.pz,
+      cameraZ,
     );
     this.camera.rotation.order = 'YXZ';
     this.camera.rotation.y = this.yaw + shakeX * 0.4;
     this.camera.rotation.x = this.pitch + shakeY * 0.4;
     this.camera.rotation.z = shakeX * 0.5;
-    this.flashlight.intensity = this.flashlightOn ? 3.2 : 0;
+    this.flashlight.intensity = this.flashlightOn ? 10.5 : 0;
   }
 
   private updateDoorsAndContainers(dt: number): void {
     for (let i = 0; i < this.doors.length; i++) {
       const dr = this.doors[i];
+      const previousOpenAmount = dr.collision.openAmount;
       dr.collision.openAmount = THREE.MathUtils.damp(
         dr.collision.openAmount,
         dr.targetOpen,
         8,
         dt,
       );
+      if (Math.abs(dr.collision.openAmount - previousOpenAmount) > 0.0005) {
+        this.volumetricPass?.invalidateShadows();
+      }
       dr.built.pivot.rotation.y =
         dr.collision.openAmount * (Math.PI * 0.48) * dr.collision.def.openSign;
     }
@@ -3193,16 +3251,26 @@ export class HouseEngine {
     for (let i = this.thrownDecoys.length - 1; i >= 0; i--) {
       const d = this.thrownDecoys[i];
       d.vy -= 14.5 * dt;
-      d.x += d.vx * dt;
       d.y += d.vy * dt;
-      d.z += d.vz * dt;
+      const swept = moveCircleWithCollisions(
+        d.x,
+        d.z,
+        d.x + d.vx * dt,
+        d.z + d.vz * dt,
+        d.y,
+        0.08,
+        HOUSE_COLLIDERS,
+        this.doors.map((door) => door.collision),
+      );
+      d.x = swept.x;
+      d.z = swept.z;
       d.mesh.position.set(d.x, d.y, d.z);
       d.mesh.rotation.x += dt * 7;
       d.mesh.rotation.z += dt * 5;
 
       const floorY = groundHeightAt(d.x, d.z, d.y);
       const hitWall =
-        d.x < -10.4 || d.x > 10.4 || d.z < -7.4 || d.z > 11.4;
+        swept.hit || d.x < -10.4 || d.x > 10.4 || d.z < -7.4 || d.z > 11.4;
 
       if (d.y <= floorY + 0.08 || hitWall) {
         const landX = THREE.MathUtils.clamp(d.x, -10.2, 10.2);
@@ -3249,6 +3317,7 @@ export class HouseEngine {
     if (res.placedTrap) {
       this.bearTraps.push(res.placedTrap);
       const trapMesh = buildBearTrap();
+      this.applyRaycastLightingToObject(trapMesh);
       trapMesh.position.set(res.placedTrap.x, res.placedTrap.y + 0.01, res.placedTrap.z);
       this.scene.add(trapMesh);
       this.bearTrapMeshes.set(res.placedTrap.id, trapMesh);
@@ -3316,7 +3385,9 @@ export class HouseEngine {
     if (this.hidingSpot) {
       this.currentPromptTarget = null;
       this.promptText = `[E] Exit ${this.hidingSpot.def.name}`;
-      this.promptSubtext = 'Wait silently until footsteps fade';
+      this.promptSubtext = this.hidingSpot.def.kind === 'bed'
+        ? 'WASD peek · Mouse look · Wait silently until footsteps fade'
+        : 'Mouse look · Wait silently until footsteps fade';
       return;
     }
 
@@ -3329,6 +3400,8 @@ export class HouseEngine {
     this.promptSubtext = null;
 
     if (hits.length === 0) return;
+    const wallHits = this.raycaster.intersectObjects(this.occlusionMeshes, false);
+    if (wallHits.length > 0 && wallHits[0].distance < hits[0].distance - 0.06) return;
     const target = this.interactLookup.get(hits[0].object);
     if (!target) return;
     this.currentPromptTarget = target;
@@ -3397,7 +3470,7 @@ export class HouseEngine {
     const active =
       this.phase === 'title' ? 0.35 : this.flashlightOn ? 1.0 : 0.0;
     this.flashUniforms.uFlashActive.value = active;
-    this.flashBeamMesh.visible = active > 0.02;
+    this.flashlight.visible = active > 0.02;
 
     if (active > 0.02) {
       this.occlusionRaycaster.set(
@@ -3448,12 +3521,6 @@ export class HouseEngine {
     if (this.clockPendulum) {
       this.clockPendulum.rotation.z = Math.sin(timeSec * 2.2) * 0.16;
     }
-    if (this.emberLight) {
-      this.emberLight.intensity = 2.0 + Math.sin(timeSec * 7.3) * 0.35 + Math.cos(timeSec * 13.1) * 0.2;
-    }
-    if (this.foyerLight) {
-      this.foyerLight.intensity = 2.0 + Math.sin(timeSec * 6.1) * 0.08 + Math.cos(timeSec * 11.4) * 0.05;
-    }
   }
 
   private emitHud(): void {
@@ -3496,7 +3563,7 @@ export class HouseEngine {
       bestTimeSeconds: this.bestTimeSeconds,
       playerX: Number(this.px.toFixed(2)),
       playerZ: Number(this.pz.toFixed(2)),
-      playerFloor: this.py >= FLOOR_1_Y * 0.5 ? 1 : 0,
+      playerFloor: this.py < -1.8 ? -1 : this.py >= FLOOR_1_Y * 0.5 ? 1 : 0,
       roomName: getRoomAtPosition(this.px, this.py, this.pz).name,
       openedContainerIds: this.containers.filter((c) => c.opened).map((c) => c.built.def.id),
       unlockedDoorIds: this.doors.filter((d) => !d.collision.locked).map((d) => d.collision.def.id),
@@ -3538,6 +3605,9 @@ export class HouseEngine {
     canvas.removeEventListener('contextmenu', this.onContextMenu);
 
     this.audio.dispose();
+    this.volumetricPass?.dispose();
+    this.bloomPass?.dispose();
+    this.gradePass?.dispose();
     this.composer?.dispose();
     this.scene.traverse((obj) => {
       const m = obj as THREE.Mesh;

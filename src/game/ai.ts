@@ -2,6 +2,7 @@ import {
   FLOOR_1_Y,
   GRANNY_RADIUS,
   GRANNY_SPAWN,
+  HOUSE_COLLIDERS,
   HOUSE_WALLS,
   HOUSE_WAYPOINTS,
 } from './levelData';
@@ -10,7 +11,7 @@ import {
   angleDiff,
   groundHeightAt,
   hasLineOfSight,
-  resolveCircleWallCollisions,
+  moveCircleWithCollisions,
 } from './physics';
 import {
   BearTrapState,
@@ -461,12 +462,14 @@ export function stepGrannyAI(
 
       const desiredX = ai.x + nx * step;
       const desiredZ = ai.z + nz * step;
-      const resolved = resolveCircleWallCollisions(
+      const resolved = moveCircleWithCollisions(
+        ai.x,
+        ai.z,
         desiredX,
-        ai.y,
         desiredZ,
+        ai.y,
         GRANNY_RADIUS,
-        HOUSE_WALLS,
+        HOUSE_COLLIDERS,
         input.doors,
       );
 
