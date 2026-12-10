@@ -49,8 +49,12 @@ const RAYCAST_SLABS = [
 ];
 
 const RAYCAST_WALLS = [...HOUSE_WALLS, ...HOUSE_OBSTACLES, ...RAYCAST_SLABS];
-const isExteriorRaycastWall = (wall: object) =>
-  'id' in wall && typeof wall.id === 'string' && wall.id.startsWith('ext_');
+
+/** Basement perimeter segments are exterior too, even though they use a cellar-specific id. */
+export const isExteriorRaycastWall = (wall: object) =>
+  'id' in wall &&
+  typeof wall.id === 'string' &&
+  (wall.id.startsWith('ext_') || wall.id.startsWith('b_cellar_'));
 export const RT_PORTAL_COUNT = HOUSE_WINDOWS.length + SKYLIGHTS.length;
 export const RT_PRACTICAL_COUNT = PRACTICAL_LIGHTS.length;
 export const RT_WALL_COUNT = RAYCAST_WALLS.length;
@@ -246,9 +250,7 @@ uniform vec2 uRtWindowBoundsMax[${RT_PORTAL_COUNT}];
 uniform vec2 uRtWindowBoundsY[${RT_PORTAL_COUNT}];
 uniform float uRtLowQuality;
 
-bool rtRayBox(vec3 ro, vec3 rd, vec3 bMin, vec3 bMax, float maxT) {
-  vec3 safeDir = sign(rd) * max(abs(rd), vec3(0.00001)) + vec3(0.00000001);
-  vec3 invDir = 1.0 / safeDir;
+bool rtRayBox(vec3 ro, vec3 invDir, vec3 bMin, vec3 bMax, float maxT) {
   vec3 t0 = (bMin - ro) * invDir;
   vec3 t1 = (bMax - ro) * invDir;
   vec3 tNear = min(t0, t1);
@@ -258,31 +260,62 @@ bool rtRayBox(vec3 ro, vec3 rd, vec3 bMin, vec3 bMax, float maxT) {
   return tMax >= max(tMin, 0.0) && tMin <= maxT;
 }
 
+bool rtSegmentOverlapsBox(vec3 segmentMin, vec3 segmentMax, vec3 boxMin, vec3 boxMax) {
+  return all(greaterThanEqual(segmentMax, boxMin))
+    && all(lessThanEqual(segmentMin, boxMax));
+}
+
 bool rtRayBlockedInternal(vec3 ro, vec3 target, bool ignoreExterior) {
   vec3 delta = target - ro;
   float dist = length(delta);
   if (dist < 0.001) return false;
   vec3 rd = delta / dist;
+  float maxT = dist - 0.025;
+  vec3 segmentEnd = ro + rd * max(maxT, 0.0);
+  vec3 segmentMin = min(ro, segmentEnd);
+  vec3 segmentMax = max(ro, segmentEnd);
+  // Compute reciprocal directions once per ray, not once per potential blocker.
+  vec3 safeDirection = sign(rd) * max(abs(rd), vec3(0.00001)) + vec3(0.00000001);
+  vec3 inverseDirection = 1.0 / safeDirection;
 
   for (int i = 0; i < ${RT_WALL_COUNT}; i++) {
     if (ignoreExterior && uRtWallMin[i].w > 0.5) continue;
-    if (rtRayBox(ro, rd, uRtWallMin[i].xyz, uRtWallMax[i].xyz, dist - 0.025)) {
-      return true;
-    }
+    vec3 wallMin = uRtWallMin[i].xyz;
+    vec3 wallMax = uRtWallMax[i].xyz;
+    // Reject blockers on other floors or outside the segment's spatial bounds
+    // before the exact slab test; inverse ray direction is shared per ray.
+    if (!rtSegmentOverlapsBox(segmentMin, segmentMax, wallMin, wallMax)) continue;
+    if (rtRayBox(ro, inverseDirection, wallMin, wallMax, maxT)) return true;
   }
 
   for (int i = 0; i < ${RT_DOOR_COUNT}; i++) {
     if (uRtDoorB[i].x < 0.001) continue;
     vec2 axis = uRtDoorA[i].zw;
     vec2 perp = vec2(-axis.y, axis.x);
+    float halfWidth = uRtDoorB[i].x;
+    float halfThickness = uRtDoorB[i].y;
+    vec2 extent = abs(axis) * halfWidth + abs(perp) * halfThickness;
+    vec3 doorMinWorld = vec3(
+      uRtDoorA[i].x - extent.x,
+      uRtDoorB[i].z,
+      uRtDoorA[i].y - extent.y
+    );
+    vec3 doorMaxWorld = vec3(
+      uRtDoorA[i].x + extent.x,
+      uRtDoorB[i].w,
+      uRtDoorA[i].y + extent.y
+    );
+    if (!rtSegmentOverlapsBox(segmentMin, segmentMax, doorMinWorld, doorMaxWorld)) continue;
+
     vec2 flatOrigin = ro.xz - uRtDoorA[i].xy;
     vec3 doorOrigin = vec3(dot(flatOrigin, axis), ro.y, dot(flatOrigin, perp));
-    vec3 doorDir = vec3(dot(rd.xz, axis), rd.y, dot(rd.xz, perp));
-    vec3 doorMin = vec3(-uRtDoorB[i].x, uRtDoorB[i].z, -uRtDoorB[i].y);
-    vec3 doorMax = vec3(uRtDoorB[i].x, uRtDoorB[i].w, uRtDoorB[i].y);
-    if (rtRayBox(doorOrigin, doorDir, doorMin, doorMax, dist - 0.025)) {
-      return true;
-    }
+    vec3 doorDirection = vec3(dot(rd.xz, axis), rd.y, dot(rd.xz, perp));
+    vec3 doorMin = vec3(-halfWidth, uRtDoorB[i].z, -halfThickness);
+    vec3 doorMax = vec3(halfWidth, uRtDoorB[i].w, halfThickness);
+    vec3 safeDoorDirection = sign(doorDirection)
+      * max(abs(doorDirection), vec3(0.00001)) + vec3(0.00000001);
+    vec3 inverseDoorDirection = 1.0 / safeDoorDirection;
+    if (rtRayBox(doorOrigin, inverseDoorDirection, doorMin, doorMax, maxT)) return true;
   }
   return false;
 }
@@ -304,8 +337,9 @@ vec3 rtEvaluateLight(
   float wrapAmount
 ) {
   vec3 toLight = lightPos - worldPos;
-  float dist = length(toLight);
-  if (dist > range || dist < 0.001) return vec3(0.0);
+  float distanceSquared = dot(toLight, toLight);
+  if (distanceSquared > range * range || distanceSquared < 0.000001) return vec3(0.0);
+  float dist = sqrt(distanceSquared);
   vec3 l = toLight / dist;
   vec3 rayOrigin = worldPos + normal * 0.035;
   if (rtRayBlocked(rayOrigin, lightPos)) return vec3(0.0);
@@ -349,7 +383,7 @@ vec3 rtEvaluateWindowFloor(
   float inRoom = roomFade.x * roomFade.y;
   if (inRoom < 0.01) return vec3(0.0);
 
-  vec3 lightDirection = normalize(uRtWindowLightDirection[portalIndex]);
+  vec3 lightDirection = uRtWindowLightDirection[portalIndex];
   float incidence = dot(lightDirection, portalNormal);
   vec3 windowHit = worldPos - lightDirection * (planeDistance / min(incidence, -0.2));
   vec3 relative = windowHit - center;

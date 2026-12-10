@@ -29,7 +29,7 @@ const INITIAL_HUD: HudSnapshot = {
     padlockOpened: false,
     deadboltOpened: false,
   },
-  objectiveHint: 'Find the Breaker Fuse in the Master Bedroom upstairs',
+  objectiveHint: 'STEP 1/2: Upstairs, search the Master Bedroom Dresser for the Breaker Fuse.',
   promptText: null,
   promptSubtext: null,
   noiseLevel: 0,

@@ -7,6 +7,13 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { VolumetricPass } from './VolumetricPass';
 import { createInitialGrannyState, stepGrannyAI, stunGranny } from './ai';
 import { HorrorAudio } from './audio';
+import { OcclusionRaycastIndex } from './OcclusionRaycastIndex';
+import {
+  canThrowItem,
+  getObjectiveHint,
+  isGameplayActive,
+  shouldDrainFlashlightBattery,
+} from './gameRules';
 import { clampTouchLookDelta, isSyntheticMouseAfterTouch } from './inputMath';
 import {
   RAYCAST_FRAGMENT_DECLARATIONS,
@@ -169,7 +176,17 @@ export class HouseEngine {
   private flashlightTarget = new THREE.Object3D();
   private dustPoints!: THREE.Points;
   private occlusionMeshes: THREE.Object3D[] = [];
+  private flashlightOcclusionIndex: OcclusionRaycastIndex | null = null;
+  private flashlightOcclusionCandidates: THREE.Object3D[] = [];
+  private flashlightOcclusionHits: THREE.Intersection[] = [];
   private occlusionRaycaster = new THREE.Raycaster();
+  private lastFlashRayPosition = new THREE.Vector3();
+  private lastFlashRayDirection = new THREE.Vector3(0, 0, -1);
+  private hasFlashRaySample = false;
+  private flashlightRaycastNeedsRefresh = true;
+  private flashlightRaycastElapsed = 0;
+  private lastFlashlightWeak = false;
+  private flashTargetMaxDist = 18;
   private smoothFlashMaxDist = 11.5;
   private flashUniforms = {
     uFlashPos: { value: new THREE.Vector3() },
@@ -186,6 +203,8 @@ export class HouseEngine {
   private isSoftwareGl = false;
 
   private frameId = 0;
+  private frameTimeoutId = 0;
+  private pendingFrameSync: WebGLSync | null = null;
   private disposed = false;
   private lastTime = 0;
   private hudEmitAccum = 0;
@@ -227,6 +246,7 @@ export class HouseEngine {
 
   // World runtime objects
   private doors: DoorRuntime[] = [];
+  private lightingDoorStates: DoorCollisionState[] = [];
   private containers: ContainerRuntime[] = [];
   private hidingSpots: BuiltHidingSpot[] = [];
   private pickups = new Map<string, ActivePickupInstance>();
@@ -400,6 +420,7 @@ export class HouseEngine {
     // Viewmodel anchor attached to camera
     this.viewmodelGroup.position.set(0.28, -0.24, -0.45);
     this.viewmodelGroup.userData.volumetricShadowExclude = true;
+    this.viewmodelGroup.userData.flashlightOcclusionDynamic = true;
     this.camera.add(this.viewmodelGroup);
 
     // Flashlight Spotlight attached to camera (dynamic GPU shadows + a faint volumetric shaft).
@@ -843,6 +864,7 @@ export class HouseEngine {
 
   private collectShadowOccluders(): void {
     const known = new Set(this.occlusionMeshes);
+    this.scene.updateMatrixWorld(true);
     this.scene.traverse((object) => {
       if (!(object instanceof THREE.Mesh) || !object.castShadow) return;
       if (object instanceof THREE.InstancedMesh) return;
@@ -850,6 +872,19 @@ export class HouseEngine {
       this.occlusionMeshes.push(object);
       known.add(object);
     });
+    this.flashlightOcclusionIndex = new OcclusionRaycastIndex(
+      this.occlusionMeshes,
+      (object) => this.hasDynamicFlashlightOcclusionAncestor(object),
+    );
+  }
+
+  private hasDynamicFlashlightOcclusionAncestor(object: THREE.Object3D): boolean {
+    let current: THREE.Object3D | null = object;
+    while (current) {
+      if (current.userData.flashlightOcclusionDynamic === true) return true;
+      current = current.parent;
+    }
+    return false;
   }
 
   private buildHouseArchitecture(): void {
@@ -1991,6 +2026,7 @@ export class HouseEngine {
     const clock = buildGrandfatherClock(this.textures);
     clock.group.position.set(-8.05, 0, -11.35);
     this.clockPendulum = clock.pendulum;
+    this.clockPendulum.userData.flashlightOcclusionDynamic = true;
     this.scene.add(clock.group);
 
     const armchair = buildArmchair(this.textures);
@@ -2111,6 +2147,7 @@ export class HouseEngine {
     for (let i = 0; i < HOUSE_DOORS.length; i++) {
       const def = HOUSE_DOORS[i];
       const built = buildDoorRig(def, this.textures);
+      built.pivot.userData.flashlightOcclusionDynamic = true;
       this.scene.add(built.pivot);
       this.occlusionMeshes.push(built.leafMesh);
       const runtime: DoorRuntime = {
@@ -2128,11 +2165,13 @@ export class HouseEngine {
         this.interactLookup.set(m, { kind: 'door', door: runtime });
       }
     }
+    this.lightingDoorStates = this.doors.map((door) => door.collision);
 
     // Containers (Drawers, Cabinets, Safe, Vent, Crate)
     for (let i = 0; i < HOUSE_CONTAINERS.length; i++) {
       const def = HOUSE_CONTAINERS[i];
       const built = buildContainerRig(def, this.textures);
+      built.root.userData.flashlightOcclusionDynamic = true;
       this.scene.add(built.root);
       const runtime: ContainerRuntime = {
         built,
@@ -2150,6 +2189,7 @@ export class HouseEngine {
 
     // Cellar Electrical Breaker Box Panel
     this.breakerBoxRig = buildBreakerBoxRig(this.textures);
+    this.breakerBoxRig.root.userData.flashlightOcclusionDynamic = true;
     this.breakerBoxRig.root.position.set(BREAKER_BOX_POS.x, BREAKER_BOX_POS.y, BREAKER_BOX_POS.z);
     this.breakerBoxRig.root.rotation.y = BREAKER_BOX_POS.rotY;
     this.scene.add(this.breakerBoxRig.root);
@@ -2162,6 +2202,7 @@ export class HouseEngine {
     for (let i = 0; i < HIDING_SPOTS.length; i++) {
       const def = HIDING_SPOTS[i];
       const built = buildHidingSpotRig(def, this.textures);
+      built.root.userData.flashlightOcclusionDynamic = true;
       this.scene.add(built.root);
       this.hidingSpots.push(built);
       for (const m of built.interactMeshes) {
@@ -2172,6 +2213,7 @@ export class HouseEngine {
 
     // Granny Stalker Model
     this.grannyRig = buildGrannyModel(this.textures);
+    this.grannyRig.root.userData.flashlightOcclusionDynamic = true;
     this.scene.add(this.grannyRig.root);
   }
 
@@ -2889,6 +2931,11 @@ export class HouseEngine {
   private throwHeldItem(): void {
     const held = this.inventory[this.activeSlot];
     if (!held || this.hidingSpot) return;
+    if (!canThrowItem(held)) {
+      this.showToast('Only bottles and mugs can be thrown as decoys.');
+      this.emitHud();
+      return;
+    }
     this.inventory[this.activeSlot] = null;
     this.refreshViewmodel();
 
@@ -3246,39 +3293,38 @@ export class HouseEngine {
   private scheduleNextFrame(): void {
     if (this.disposed) return;
     if (this.isSoftwareGl) {
-      this.afterDraw(() => {
-        if (!this.disposed) {
-          this.frameId = requestAnimationFrame(() => this.tick());
-        }
-      });
-    } else {
-      this.frameId = requestAnimationFrame(() => this.tick());
-    }
-  }
-
-  private afterDraw(cb: () => void): void {
-    if (this.disposed) return;
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.flush();
-    const waitMs = this.keysHeld.size > 0 ? 90 : 180;
-    let polls = 0;
-    const poll = () => {
-      if (this.disposed) return;
+      // Keep only one software-rendered frame in flight. Poll asynchronously so
+      // the CPU never blocks on SwiftShader and the browser can process input.
+      const gl = this.renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       if (!sync) {
-        this.frameId = window.setTimeout(cb, waitMs);
+        this.frameTimeoutId = window.setTimeout(() => {
+          if (!this.disposed) this.frameId = requestAnimationFrame(() => this.tick());
+        }, 1000 / 30);
         return;
       }
-      polls += 1;
-      const status = gl.getSyncParameter(sync, gl.SYNC_STATUS);
-      if (status === gl.UNSIGNALED && polls < 400) {
-        this.frameId = window.setTimeout(poll, 10);
-      } else {
-        gl.deleteSync(sync);
-        this.frameId = window.setTimeout(cb, waitMs);
-      }
-    };
-    this.frameId = window.setTimeout(poll, 10);
+
+      this.pendingFrameSync = sync;
+      gl.flush();
+      const poll = () => {
+        if (this.disposed) {
+          gl.deleteSync(sync);
+          if (this.pendingFrameSync === sync) this.pendingFrameSync = null;
+          return;
+        }
+        const status = gl.clientWaitSync(sync, 0, 0);
+        if (status !== gl.TIMEOUT_EXPIRED) {
+          gl.deleteSync(sync);
+          if (this.pendingFrameSync === sync) this.pendingFrameSync = null;
+          this.frameId = requestAnimationFrame(() => this.tick());
+        } else {
+          this.frameTimeoutId = window.setTimeout(poll, 16);
+        }
+      };
+      this.frameTimeoutId = window.setTimeout(poll, 16);
+      return;
+    }
+    this.frameId = requestAnimationFrame(() => this.tick());
   }
 
   private tick(): void {
@@ -3292,7 +3338,7 @@ export class HouseEngine {
 
     if (this.phase === 'title') {
       this.updateTitleFlyover(dt);
-    } else if (this.phase === 'playing' && !this.mapOpen) {
+    } else if (isGameplayActive(this.phase, this.mapOpen)) {
       if (this.hitstopTimer > 0) {
         this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       } else {
@@ -3317,7 +3363,7 @@ export class HouseEngine {
       _vec3.z,
       this.grannyAI.behavior === 'stunned',
     );
-    this.raycastLighting.updateDoors(this.doors.map((door) => door.collision));
+    this.raycastLighting.updateDoors(this.lightingDoorStates);
     this.raycastLighting.updateFlicker(now / 1000);
     this.volumetricPass?.setTime(now / 1000);
     this.volumetricPass?.setFlashlight(
@@ -3815,10 +3861,27 @@ export class HouseEngine {
     this.promptText = null;
     this.promptSubtext = null;
 
-    if (hits.length === 0) return;
-    const wallHits = this.raycaster.intersectObjects(this.occlusionMeshes, false);
-    if (wallHits.length > 0 && wallHits[0].distance < hits[0].distance - 0.06) return;
-    const target = this.interactLookup.get(hits[0].object);
+    const targetHit = hits.find((hit) => {
+      const candidate = this.interactLookup.get(hit.object);
+      // Once a container has been opened, let its contents receive the ray
+      // instead of letting the drawer itself keep masking the pickup prompt.
+      return candidate && !(candidate.kind === 'container' && candidate.cont.opened);
+    });
+    if (!targetHit) return;
+
+    const occlusionCandidates = this.flashlightOcclusionIndex?.queryRay(
+      this.raycaster.ray,
+      this.raycaster.far,
+      this.flashlightOcclusionCandidates,
+    ) ?? this.occlusionMeshes;
+    this.flashlightOcclusionHits.length = 0;
+    const wallHits = this.raycaster.intersectObjects(
+      occlusionCandidates,
+      false,
+      this.flashlightOcclusionHits,
+    );
+    if (wallHits.length > 0 && wallHits[0].distance < targetHit.distance - 0.06) return;
+    const target = this.interactLookup.get(targetHit.object);
     if (!target) return;
     this.currentPromptTarget = target;
 
@@ -3903,7 +3966,7 @@ export class HouseEngine {
     this.camera.getWorldDirection(this.flashUniforms.uFlashDir.value);
     this.flashUniforms.uDustCenter.value.copy(this.camera.position);
 
-    if (this.phase === 'playing' && this.flashlightOn) {
+    if (shouldDrainFlashlightBattery(this.phase, this.mapOpen, this.flashlightOn)) {
       this.battery = Math.max(0, this.battery - 1.25 * dt);
     }
 
@@ -3918,22 +3981,63 @@ export class HouseEngine {
     this.flashlight.visible = active > 0.02;
 
     if (active > 0.02) {
-      this.occlusionRaycaster.set(
-        this.flashUniforms.uFlashPos.value,
-        this.flashUniforms.uFlashDir.value,
-      );
-      this.occlusionRaycaster.near = 0.25;
-      this.occlusionRaycaster.far = this.battery <= 0.1 ? 8.5 : 19.5;
-      const hits = this.occlusionRaycaster.intersectObjects(this.occlusionMeshes, false);
-      const defaultRange = this.battery <= 0.1 ? 7.5 : 18.0;
-      const targetDist = hits.length > 0 ? Math.max(0.6, hits[0].distance) : defaultRange;
+      const origin = this.flashUniforms.uFlashPos.value;
+      const direction = this.flashUniforms.uFlashDir.value;
+      const weakBattery = this.battery <= 0.1;
+      this.flashlightRaycastElapsed += dt;
+      if (weakBattery !== this.lastFlashlightWeak) {
+        this.flashlightRaycastNeedsRefresh = true;
+        this.lastFlashlightWeak = weakBattery;
+      }
+
+      // The flashlight cone changes continuously, but its nearest blocker rarely
+      // does. Recast on meaningful motion and at a short maximum interval rather
+      // than traversing every scene mesh on every rendered frame.
+      const moved = !this.hasFlashRaySample ||
+        origin.distanceToSquared(this.lastFlashRayPosition) > 0.12 * 0.12;
+      const turned = !this.hasFlashRaySample || direction.dot(this.lastFlashRayDirection) < 0.9996;
+      const maxAge = this.isSoftwareGl ? 0.18 : 0.08;
+      if (
+        this.flashlightRaycastNeedsRefresh ||
+        moved ||
+        turned ||
+        this.flashlightRaycastElapsed >= maxAge
+      ) {
+        this.occlusionRaycaster.set(origin, direction);
+        this.occlusionRaycaster.near = 0.25;
+        this.occlusionRaycaster.far = weakBattery ? 8.5 : 19.5;
+        const candidates = this.flashlightOcclusionIndex?.queryRay(
+          this.occlusionRaycaster.ray,
+          this.occlusionRaycaster.far,
+          this.flashlightOcclusionCandidates,
+        ) ?? this.occlusionMeshes;
+        this.flashlightOcclusionHits.length = 0;
+        const hits = this.occlusionRaycaster.intersectObjects(
+          candidates,
+          false,
+          this.flashlightOcclusionHits,
+        );
+        const defaultRange = weakBattery ? 7.5 : 18.0;
+        this.flashTargetMaxDist = hits.length > 0
+          ? Math.max(0.6, hits[0].distance)
+          : defaultRange;
+        this.lastFlashRayPosition.copy(origin);
+        this.lastFlashRayDirection.copy(direction);
+        this.hasFlashRaySample = true;
+        this.flashlightRaycastNeedsRefresh = false;
+        this.flashlightRaycastElapsed = 0;
+      }
+
       this.smoothFlashMaxDist = THREE.MathUtils.damp(
         this.smoothFlashMaxDist,
-        targetDist,
+        this.flashTargetMaxDist,
         24,
         Math.max(dt, 0.016),
       );
       this.flashUniforms.uFlashMaxDist.value = this.smoothFlashMaxDist;
+    } else {
+      this.flashlightRaycastNeedsRefresh = true;
+      this.hasFlashRaySample = false;
     }
   }
 
@@ -3970,25 +4074,18 @@ export class HouseEngine {
   }
 
   private computeObjectiveHint(): string {
-    if (this.trappedTimer > 0) {
-      return 'Mash [E] or [Space] to pry free from the Bear Trap!';
-    }
-    if (!this.powerRestored) {
-      if (this.hasItemInInventory('breaker_fuse') !== -1) {
-        return 'Take the Breaker Fuse down to the Cellar Breaker Panel';
-      }
-      return 'Find the Breaker Fuse in the Master Bedroom upstairs';
-    }
-    const missing: string[] = [];
-    if (!this.escapeLocks.planksRemoved) missing.push('Crowbar');
-    if (!this.escapeLocks.wireCut) missing.push('Wire Cutters');
-    if (!this.escapeLocks.padlockOpened) missing.push('Padlock Key');
-    if (!this.escapeLocks.deadboltOpened) missing.push('Master Key');
-    if (missing.length > 0) {
-      const cleared = 4 - missing.length;
-      return `Front Door (${cleared}/4 Locks): find ${missing.slice(0, 2).join(' & ')}`;
-    }
-    return 'All locks & power cleared — escape through the Front Door!';
+    return getObjectiveHint({
+      trapped: this.trappedTimer > 0,
+      powerRestored: this.powerRestored,
+      inventory: this.inventory,
+      escapeLocks: this.escapeLocks,
+      unlockedDoorIds: this.doors
+        .filter((door) => !door.collision.locked)
+        .map((door) => door.collision.def.id),
+      openedContainerIds: this.containers
+        .filter((container) => container.opened)
+        .map((container) => container.built.def.id),
+    });
   }
 
   private emitHud(): void {
@@ -4059,7 +4156,11 @@ export class HouseEngine {
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
-    clearTimeout(this.frameId);
+    clearTimeout(this.frameTimeoutId);
+    if (this.pendingFrameSync) {
+      (this.renderer.getContext() as WebGL2RenderingContext).deleteSync(this.pendingFrameSync);
+      this.pendingFrameSync = null;
+    }
     this.resizeObserver?.disconnect();
 
     window.removeEventListener('keydown', this.onKeyDown);

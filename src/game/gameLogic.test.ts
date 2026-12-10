@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 import {
   BASEMENT_STAIR_ZONE,
   BREAKER_BOX_POS,
@@ -35,10 +36,19 @@ import {
 } from './physics';
 import {
   createInitialGrannyState,
+  findNearestWaypoint,
   findWaypointPath,
   stepGrannyAI,
   stunGranny,
 } from './ai';
+import {
+  canThrowItem,
+  getObjectiveHint,
+  isGameplayActive,
+  shouldDrainFlashlightBattery,
+} from './gameRules';
+import { buildContainerRig } from './models';
+import type { HouseTextures } from './textures';
 import {
   clampTouchLookDelta,
   computeJoystickVector,
@@ -302,6 +312,122 @@ test('waypoint graph connects spawn area to upper floor, cellar, and locked room
   assert.equal(openAttic[openAttic.length - 1], 'u_attic_n');
 });
 
+test('Granny waypoint snapping keeps the upper half of the staircase on stair nodes', () => {
+  const middleStairY = groundHeightAt(3.9, -5.0, 2.9);
+  const upperStairY = groundHeightAt(2.66, -7.2, 3.85);
+  assert.equal(findNearestWaypoint(3.9, middleStairY, -5.0).id, 'stair_mid');
+  assert.equal(findNearestWaypoint(2.66, upperStairY, -7.2).id, 'u_stair_top');
+});
+
+test('Granny follows the waypoint route onto the upper landing instead of stalling at the railing', () => {
+  const ai = createInitialGrannyState();
+  ai.x = 3.9;
+  ai.z = -5.0;
+  ai.y = groundHeightAt(ai.x, ai.z, 2.9);
+  ai.behavior = 'chase';
+  ai.stateTimer = 20;
+  ai.path = [];
+  const target = { x: -10.8, y: FLOOR_1_Y, z: 8.0 };
+  const doors = makeDefaultDoors(true);
+
+  let reachedUpperLanding = false;
+  for (let i = 0; i < 240; i++) {
+    stepGrannyAI(ai, {
+      dt: 1 / 30,
+      elapsed: i / 30,
+      difficulty: 'normal',
+      playerX: target.x,
+      playerY: target.y,
+      playerZ: target.z,
+      playerCrouching: false,
+      playerHidden: true,
+      doors,
+      latestNoise: null,
+      traps: [],
+    });
+    if (ai.y >= FLOOR_1_Y - 0.1 && ai.z < STAIR_ZONE.topZ - 0.2) {
+      reachedUpperLanding = true;
+      break;
+    }
+  }
+
+  assert.equal(reachedUpperLanding, true, 'Granny should climb the stairs and pass the upper rail');
+});
+
+test('the Breaker Fuse is in a reachable Master Bedroom dresser with an open top', () => {
+  const dresser = HOUSE_CONTAINERS.find((container) => container.id === 'cont_master_dresser');
+  assert.ok(dresser, 'The Master Bedroom dresser should exist');
+  assert.equal(dresser.initialItem, 'breaker_fuse');
+  assert.equal(dresser.floor, 1);
+  assert.equal(getRoomAtPosition(dresser.x, dresser.y, dresser.z).id, 'master_bed');
+
+  const blankTexture = new THREE.Texture();
+  const rig = buildContainerRig(dresser, {
+    walnutGrainMap: blankTexture,
+    walnutGrainNormal: blankTexture,
+    walnutGrainRough: blankTexture,
+    darkWoodMap: blankTexture,
+    darkWoodNormal: blankTexture,
+    darkWoodRough: blankTexture,
+    wroughtIronMap: blankTexture,
+    wroughtIronNormal: blankTexture,
+    wroughtIronRough: blankTexture,
+    tarnishedBrassMap: blankTexture,
+    tarnishedBrassNormal: blankTexture,
+    tarnishedBrassRough: blankTexture,
+  } as HouseTextures);
+  const drawerParts = rig.openPivot.children
+    .map((child) => child.name)
+    .filter((name) => name.startsWith('drawer-'));
+  assert.deepEqual(drawerParts, [
+    'drawer-bottom',
+    'drawer-side-left',
+    'drawer-side-right',
+    'drawer-back',
+    'drawer-front',
+    'drawer-handle',
+  ]);
+  assert.ok(rig.itemAnchor.position.y + 0.08 > 0.725, 'The item must sit above the drawer bottom');
+  assert.ok(rig.itemAnchor.position.y + 0.08 < 0.92, 'The item must remain inside the open drawer walls');
+  assert.ok(!drawerParts.includes('drawer-top'), 'The drawer must not cover the fuse with a solid top');
+});
+
+test('escape-tool containers expose items beyond solid safe, vent, and chest shells', () => {
+  const blankTexture = new THREE.Texture();
+  const textures = {
+    walnutGrainMap: blankTexture,
+    walnutGrainNormal: blankTexture,
+    walnutGrainRough: blankTexture,
+    darkWoodMap: blankTexture,
+    darkWoodNormal: blankTexture,
+    darkWoodRough: blankTexture,
+    wroughtIronMap: blankTexture,
+    wroughtIronNormal: blankTexture,
+    wroughtIronRough: blankTexture,
+    tarnishedBrassMap: blankTexture,
+    tarnishedBrassNormal: blankTexture,
+    tarnishedBrassRough: blankTexture,
+    safeDialMap: blankTexture,
+    crateStencilMap: blankTexture,
+    crateStencilNormal: blankTexture,
+    crateStencilRough: blankTexture,
+  } as HouseTextures;
+  const safe = HOUSE_CONTAINERS.find((container) => container.id === 'cont_study_safe');
+  const vent = HOUSE_CONTAINERS.find((container) => container.id === 'cont_upper_vent');
+  const chest = HOUSE_CONTAINERS.find((container) => container.id === 'cont_attic_crate');
+  assert.ok(safe && vent && chest);
+  assert.equal(safe.initialItem, 'master_key');
+  assert.equal(vent.initialItem, 'safe_key');
+  assert.equal(chest.initialItem, 'crowbar');
+
+  const safeRig = buildContainerRig(safe, textures);
+  const ventRig = buildContainerRig(vent, textures);
+  const chestRig = buildContainerRig(chest, textures);
+  assert.ok(safeRig.itemAnchor.position.z > 0.48, 'The Master Key must sit outside the solid safe face');
+  assert.ok(ventRig.itemAnchor.position.z > 0.14, 'The Safe Key must sit in front of the solid vent grille');
+  assert.ok(chestRig.itemAnchor.position.y + 0.08 > 0.68, 'The Crowbar must sit above the solid chest body');
+});
+
 test('Granny spawns inside the Ground Floor Living Parlor and actively patrols', () => {
   const ai = createInitialGrannyState();
   assert.equal(getRoomAtPosition(ai.x, ai.y, ai.z).id, 'parlor');
@@ -441,6 +567,164 @@ test('Granny AI spots non-hidden player in front cone, chases, winds up, and str
     if (r.hitPlayer) hit = true;
   }
   assert.equal(hit, true, 'Granny windup should resolve into hit when player stays in range');
+});
+
+test('Keeper vision is blocked by tall opaque furniture', () => {
+  const doors = makeDefaultDoors();
+  const ai = createInitialGrannyState();
+  ai.x = -14.9;
+  ai.y = 0;
+  ai.z = -10.7;
+  ai.yaw = 0;
+  const wardrobe = HOUSE_OBSTACLES.find((box) => box.id === 'ob_parlor_wardrobe')!;
+
+  assert.equal(
+    segmentIntersectsAABB(-14.9, 1.65, -10.7, -14.9, 1.6, -7.8, wardrobe),
+    true,
+    'The test sightline must cross the wardrobe bounds',
+  );
+  assert.equal(
+    hasLineOfSight(-14.9, 1.65, -10.7, -14.9, 1.6, -7.8, [...HOUSE_WALLS, ...HOUSE_OBSTACLES], doors),
+    false,
+    'A wardrobe should occlude eye-level vision',
+  );
+
+  const result = stepGrannyAI(ai, {
+    dt: 0.05,
+    elapsed: 4,
+    difficulty: 'normal',
+    playerX: -14.9,
+    playerY: 0,
+    playerZ: -7.8,
+    playerCrouching: false,
+    playerHidden: false,
+    doors,
+    latestNoise: null,
+    traps: [],
+  });
+  assert.notEqual(result.eventCue, 'spotted');
+  assert.equal(ai.spottedPlayer, false);
+});
+
+test('Keeper windup swing misses when a wall blocks the player at impact', () => {
+  const doors = makeDefaultDoors();
+  const ai = createInitialGrannyState();
+  ai.x = -6.8;
+  ai.y = 0;
+  ai.z = 0;
+  ai.behavior = 'windup';
+  ai.windupTimer = 0.02;
+
+  assert.equal(
+    hasLineOfSight(-6.8, 1.65, 0, -4.9, 1.6, 0, HOUSE_WALLS, doors),
+    false,
+    'The test actors must be separated by the west interior wall',
+  );
+
+  const result = stepGrannyAI(ai, {
+    dt: 0.05,
+    elapsed: 10,
+    difficulty: 'normal',
+    playerX: -4.9,
+    playerY: 0,
+    playerZ: 0,
+    playerCrouching: false,
+    playerHidden: false,
+    doors,
+    latestNoise: null,
+    traps: [],
+  });
+  assert.equal(result.eventCue, 'swing');
+  assert.equal(result.hitPlayer, false, 'A committed swing must not hit through a wall');
+});
+
+test('map pauses gameplay and flashlight battery drain', () => {
+  assert.equal(isGameplayActive('playing', false), true);
+  assert.equal(isGameplayActive('playing', true), false);
+  assert.equal(isGameplayActive('paused', false), false);
+  assert.equal(shouldDrainFlashlightBattery('playing', false, true), true);
+  assert.equal(shouldDrainFlashlightBattery('playing', true, true), false);
+  assert.equal(shouldDrainFlashlightBattery('paused', false, true), false);
+  assert.equal(shouldDrainFlashlightBattery('playing', false, false), false);
+});
+
+test('only bottle and mug decoys can be thrown', () => {
+  assert.equal(canThrowItem('glass_bottle'), true);
+  assert.equal(canThrowItem('tin_mug'), true);
+  assert.equal(canThrowItem('master_key'), false);
+  assert.equal(canThrowItem('breaker_fuse'), false);
+  assert.equal(canThrowItem(null), false);
+});
+
+test('objective guidance gives the location and next action for every escape stage', () => {
+  const base = {
+    trapped: false,
+    powerRestored: false,
+    inventory: [null, null, null, null] as const,
+    escapeLocks: {
+      planksRemoved: false,
+      wireCut: false,
+      padlockOpened: false,
+      deadboltOpened: false,
+    },
+    unlockedDoorIds: [] as string[],
+    openedContainerIds: [] as string[],
+  };
+  assert.match(getObjectiveHint(base), /Master Bedroom Dresser/);
+  assert.match(
+    getObjectiveHint({ ...base, inventory: ['breaker_fuse', null, null, null] }),
+    /Cellar Breaker Panel/,
+  );
+
+  const afterPower = { ...base, powerRestored: true };
+  assert.match(getObjectiveHint(afterPower), /Kitchen Counter Drawer.*Study Key/);
+  const studyOpen = { ...afterPower, unlockedDoorIds: ['door_study'] };
+  assert.match(getObjectiveHint(studyOpen), /Study Workbench Drawer.*Wire Cutters/);
+
+  const cuttersFound = {
+    ...studyOpen,
+    inventory: ['wire_cutters', null, null, null] as const,
+    escapeLocks: { ...base.escapeLocks, planksRemoved: true },
+  };
+  assert.match(getObjectiveHint(cuttersFound), /Front Door.*alarm wire/);
+
+  const wireAndAtticCleared = {
+    ...afterPower,
+    unlockedDoorIds: ['door_study', 'door_attic'],
+    escapeLocks: { ...base.escapeLocks, wireCut: true },
+  };
+  assert.match(getObjectiveHint(wireAndAtticCleared), /Attic Storage Chest.*Crowbar/);
+  const planksCleared = {
+    ...wireAndAtticCleared,
+    escapeLocks: { ...wireAndAtticCleared.escapeLocks, planksRemoved: true },
+  };
+  assert.match(getObjectiveHint(planksCleared), /Cellar Supply Chest.*Padlock Key/);
+
+  const padlockCleared = {
+    ...planksCleared,
+    escapeLocks: { ...planksCleared.escapeLocks, padlockOpened: true },
+  };
+  assert.match(getObjectiveHint(padlockCleared), /Parlor Chest.*Screwdriver/);
+  const screwdriverFound = {
+    ...padlockCleared,
+    inventory: ['screwdriver', null, null, null] as const,
+  };
+  assert.match(getObjectiveHint(screwdriverFound), /Upper Gallery Wall Vent.*Safe Key/);
+  const ventOpened = {
+    ...screwdriverFound,
+    openedContainerIds: ['cont_upper_vent'],
+  };
+  assert.match(getObjectiveHint(ventOpened), /pick up the Safe Key/i);
+  const safeKeyFound = {
+    ...ventOpened,
+    inventory: ['screwdriver', 'safe_key', null, null] as const,
+  };
+  assert.match(getObjectiveHint(safeKeyFound), /Study Iron Safe.*Master Key/);
+  const safeOpened = {
+    ...safeKeyFound,
+    openedContainerIds: ['cont_upper_vent', 'cont_study_safe'],
+  };
+  assert.match(getObjectiveHint(safeOpened), /Take the Master Key/);
 });
 
 test('stunGranny immobilizes Granny during stun window before resuming patrol', () => {

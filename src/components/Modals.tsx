@@ -77,7 +77,7 @@ export function Modals({
           </svg>
 
           <p className="text-base text-[#d5cbb7] font-ui font-medium leading-relaxed max-w-md mb-6 tracking-wide">
-            Five nights to restore the cellar breaker, unseal all four front-door locks, and escape. Conserve flashlight cells, hide under beds or in wardrobes, and hurl bottles at the Keeper to stun her.
+            First, search the upstairs Master Bedroom Dresser for the Breaker Fuse and install it at the Cellar Breaker Panel. Then clear all four Front Door locks and escape before Night Five. Press Tab for the step-by-step route and item locations.
           </p>
 
           {/* Segmented Difficulty Switcher */}

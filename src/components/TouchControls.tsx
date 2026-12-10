@@ -4,6 +4,7 @@ import {
   shouldTriggerOnClick,
   shouldTriggerOnPointerDown,
 } from '../game/inputMath';
+import { canThrowItem } from '../game/gameRules';
 import { HudSnapshot } from '../game/types';
 
 interface TouchControlsProps {
@@ -57,7 +58,9 @@ export function TouchControls({
     autoSprint: false,
   });
 
-  const hasHeldItem = Boolean(hud.inventory[hud.activeSlot]);
+  const heldItemId = hud.inventory[hud.activeSlot];
+  const hasHeldItem = Boolean(heldItemId);
+  const canThrowHeldItem = canThrowItem(heldItemId) && !Boolean(hud.hidingIn);
   const interactHighlight = Boolean(hud.promptText);
   const interactLabel = deriveInteractShortLabel(hud.promptText);
 
@@ -227,14 +230,14 @@ export function TouchControls({
             type="button"
             tabIndex={-1}
             data-testid="touch-btn-throw"
-            aria-label="Throw held item"
-            title="Throw Held Item [Q]"
-            disabled={!hasHeldItem || Boolean(hud.hidingIn)}
-            {...makeMultiTouchHandlers('throw', onThrow, !hasHeldItem || Boolean(hud.hidingIn))}
+            aria-label={canThrowHeldItem ? 'Throw held decoy' : 'Throw unavailable: pick up a bottle or mug'}
+            title={canThrowHeldItem ? 'Throw decoy [Q]' : 'Only bottles and mugs can be thrown'}
+            disabled={!canThrowHeldItem}
+            {...makeMultiTouchHandlers('throw', onThrow, !canThrowHeldItem)}
             className={`touch-btn touch-none w-11 h-11 sm:w-12 sm:h-12 rounded-lg flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-transform ${
               pressedMap.throw ? 'scale-95 border-[#f2c94c]' : ''
             } ${
-              hasHeldItem && !hud.hidingIn
+              canThrowHeldItem
                 ? 'text-[#f2e8d5] hover:border-[#e2b85e]'
                 : 'text-[#6c6458] opacity-55 cursor-not-allowed'
             }`}

@@ -5,8 +5,10 @@ import {
   GRANNY_SPAWN,
   HIDING_SPOTS,
   HOUSE_COLLIDERS,
+  HOUSE_OBSTACLES,
   HOUSE_WALLS,
   HOUSE_WAYPOINTS,
+  STAIR_ZONE,
 } from './levelData';
 import {
   DoorCollisionState,
@@ -71,6 +73,21 @@ const WAYPOINT_MAP = new Map<string, Waypoint>(
   HOUSE_WAYPOINTS.map((w) => [w.id, w]),
 );
 
+// Walls and opaque prop AABBs block the Keeper's view. Low furniture does not
+// block eye-level sight because its bounds do not intersect the sight segment.
+const HOUSE_VISION_OCCLUDERS = [...HOUSE_WALLS, ...HOUSE_OBSTACLES];
+const MAIN_STAIR_WAYPOINT_IDS = new Set(['g_stair_bot', 'stair_mid', 'u_stair_top']);
+
+function isOnMainStairFlight(x: number, z: number): boolean {
+  const margin = GRANNY_RADIUS;
+  return (
+    x >= STAIR_ZONE.minX - margin &&
+    x <= STAIR_ZONE.maxX + margin &&
+    z >= STAIR_ZONE.topZ - margin &&
+    z <= STAIR_ZONE.bottomZ + margin
+  );
+}
+
 function isWaypointAccessible(wp: Waypoint, lockedDoorIds?: Set<string>): boolean {
   if (!lockedDoorIds || !wp.requiresUnlockedDoorId) return true;
   return !lockedDoorIds.has(wp.requiresUnlockedDoorId);
@@ -126,16 +143,21 @@ export function findNearestWaypoint(
   blockedDoorIds?: Set<string>,
 ): Waypoint {
   const floor: -1 | 0 | 1 = y < -1.8 ? -1 : y >= FLOOR_1_Y * 0.5 ? 1 : 0;
+  const onMainStairFlight = isOnMainStairFlight(x, z);
   let best: Waypoint = WAYPOINT_MAP.get(GRANNY_SPAWN.waypointId) ?? HOUSE_WAYPOINTS[0];
   let bestScore = Infinity;
 
   for (let i = 0; i < HOUSE_WAYPOINTS.length; i++) {
     const wp = HOUSE_WAYPOINTS[i];
     if (!isWaypointAccessible(wp, blockedDoorIds)) continue;
+    // The upper half of the ramp is high enough to look like floor 1, but it is
+    // still physically inside the stairwell. Keep it attached to stair nodes so
+    // A* routes to the top landing instead of cutting through the safety railing.
+    if (onMainStairFlight && !MAIN_STAIR_WAYPOINT_IDS.has(wp.id)) continue;
 
     const dx = wp.x - x;
     const dz = wp.z - z;
-    const floorPenalty = wp.floor === floor ? 0 : 180;
+    const floorPenalty = onMainStairFlight ? 0 : wp.floor === floor ? 0 : 180;
     const score = dx * dx + dz * dz + floorPenalty;
     if (score < bestScore) {
       bestScore = score;
@@ -323,7 +345,7 @@ export function stepGrannyAI(
         input.playerX,
         playerEyeY,
         input.playerZ,
-        HOUSE_WALLS,
+        HOUSE_VISION_OCCLUDERS,
         input.doors,
       );
     }
@@ -414,7 +436,18 @@ export function stepGrannyAI(
       ai.behavior = 'attack';
       ai.attackCooldown = 1.35;
       result.eventCue = 'swing';
-      if (distToPlayer <= 2.4 && Math.abs(dyToP) < 1.95) {
+      const attackArcHalfAngle = Math.PI * 0.4;
+      const playerAngle = Math.atan2(dxToP, dzToP);
+      const playerInSwingArc =
+        Math.abs(angleDiff(ai.yaw, playerAngle)) <= attackArcHalfAngle;
+      // A committed windup may still swing, but it only connects if the player
+      // remains visible, close, and inside the bat's forward arc at impact.
+      if (
+        canSeePlayer &&
+        playerInSwingArc &&
+        distToPlayer <= 2.4 &&
+        Math.abs(dyToP) < 1.95
+      ) {
         result.hitPlayer = true;
       }
       ai.stateTimer = 0.4;
@@ -427,7 +460,11 @@ export function stepGrannyAI(
     }
   } else if (ai.behavior === 'chase') {
     if (canSeePlayer) {
-      if (Math.abs(dyToP) < 1.6) {
+      const canDirectlyPursue =
+        Math.abs(dyToP) < 1.6 &&
+        !isOnMainStairFlight(ai.x, ai.z) &&
+        !isOnMainStairFlight(input.playerX, input.playerZ);
+      if (canDirectlyPursue) {
         moveTargetX = chaseTargetX;
         moveTargetZ = chaseTargetZ;
       } else {
@@ -463,7 +500,7 @@ export function stepGrannyAI(
         input.playerZ,
         lockedDoorIds,
       );
-      if (ai.path.length === 0) {
+      if (ai.path.length === 0 || ai.path[ai.path.length - 1] !== goalWp.id) {
         ai.path = findWaypointPath(startWp.id, goalWp.id, lockedDoorIds);
       }
       const nextWp = WAYPOINT_MAP.get(ai.path[0] ?? goalWp.id) ?? goalWp;
