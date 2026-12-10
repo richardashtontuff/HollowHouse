@@ -4,11 +4,12 @@ import {
   HOUSE_DOORS,
   HOUSE_ROOMS,
   HOUSE_WALLS,
+  BASEMENT_STAIR_ZONE,
   INITIAL_LOOSE_PICKUPS,
   ITEM_DEFS,
   STAIR_ZONE,
 } from '../game/levelData';
-import { HudSnapshot, ItemId } from '../game/types';
+import { HouseFloor, HudSnapshot, ItemId } from '../game/types';
 
 interface HouseMapModalProps {
   hud: HudSnapshot;
@@ -62,6 +63,7 @@ const ROOM_LABEL_LAYOUT: Record<
   master_bed: { x: -7.4, z: 1.5, lines: ['Master Bedroom'] },
   upper_landing: { x: -0.7, z: 5.5, lines: ['Upper', 'Gallery'] },
   attic: { x: 7.6, z: 2.0, lines: ['Attic Trophy', 'Room'] },
+  basement: { x: 7.5, z: 6.6, lines: ['The Cellar'] },
 };
 
 const CONTAINER_LABEL_LAYOUT: Record<
@@ -82,7 +84,7 @@ function FloorBlueprint({
   floor,
   hud,
 }: {
-  floor: 0 | 1;
+  floor: HouseFloor;
   hud: HudSnapshot;
 }) {
   const rooms = HOUSE_ROOMS.filter((r) => r.floor === floor);
@@ -96,7 +98,11 @@ function FloorBlueprint({
     <div className="bg-[#11151e] border border-[#4c4338]/80 rounded-md p-2.5 flex flex-col">
       <div className="flex items-center justify-between mb-1.5">
         <h3 className="text-[11px] font-ui font-bold uppercase tracking-widest text-[#e5dcc9]">
-          {floor === 0 ? 'Ground Floor — Main Level' : 'Upper Floor — Bedrooms & Attic'}
+          {floor === -1
+            ? 'Basement — Cellar'
+            : floor === 0
+              ? 'Ground Floor — Main Level'
+              : 'Upper Floor — Bedrooms & Attic'}
         </h3>
         {hud.playerFloor === floor && (
           <span className="text-[10px] font-ui font-semibold uppercase tracking-wider text-[#e2b85e]">
@@ -108,7 +114,7 @@ function FloorBlueprint({
       <svg
         viewBox="-12 -9 24 22.5"
         className="w-full max-h-[42vh] bg-[#0b1018] border border-[#2a3342] rounded"
-        aria-label={floor === 0 ? 'Ground floor map' : 'Upper floor map'}
+        aria-label={floor === -1 ? 'Basement map' : floor === 0 ? 'Ground floor map' : 'Upper floor map'}
       >
         <defs>
           <pattern id={`grid-${floor}`} width="2" height="2" patternUnits="userSpaceOnUse">
@@ -151,8 +157,8 @@ function FloorBlueprint({
           );
         })}
 
-        {/* Grand Staircase */}
-        <g>
+        {/* Grand staircase is only present on the two occupied house floors. */}
+        {floor !== -1 && <g>
           <rect
             x={STAIR_ZONE.minX}
             y={STAIR_ZONE.topZ}
@@ -186,7 +192,66 @@ function FloorBlueprint({
           >
             {floor === 0 ? 'STAIRS UP' : 'STAIRS'}
           </text>
-        </g>
+        </g>}
+
+        {floor === 0 && (
+          <g>
+            <rect
+              x={BASEMENT_STAIR_ZONE.minX}
+              y={BASEMENT_STAIR_ZONE.bottomZ}
+              width={BASEMENT_STAIR_ZONE.maxX - BASEMENT_STAIR_ZONE.minX}
+              height={BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ}
+              fill="#6e4931"
+              fillOpacity="0.18"
+              stroke="#d6aa6a"
+              strokeWidth="0.09"
+              strokeDasharray="0.18 0.12"
+            />
+            <text
+              x={(BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5}
+              y={(BASEMENT_STAIR_ZONE.topZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5}
+              textAnchor="middle"
+              fill="#e4c38e"
+              fontSize="0.38"
+            >
+              CELLAR
+            </text>
+          </g>
+        )}
+
+        {floor === -1 && (
+          <g>
+            <rect
+              x={BASEMENT_STAIR_ZONE.minX}
+              y={BASEMENT_STAIR_ZONE.bottomZ}
+              width={BASEMENT_STAIR_ZONE.maxX - BASEMENT_STAIR_ZONE.minX}
+              height={BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ}
+              fill="#211a17"
+              stroke="#92785b"
+              strokeWidth="0.08"
+            />
+            {Array.from({ length: 7 }).map((_, index) => (
+              <line
+                key={index}
+                x1={BASEMENT_STAIR_ZONE.minX + 0.12}
+                y1={BASEMENT_STAIR_ZONE.bottomZ + 0.2 + index * (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ - 0.4) / 6}
+                x2={BASEMENT_STAIR_ZONE.maxX - 0.12}
+                y2={BASEMENT_STAIR_ZONE.bottomZ + 0.2 + index * (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ - 0.4) / 6}
+                stroke="#b89565"
+                strokeWidth="0.07"
+              />
+            ))}
+            <text
+              x={(BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5}
+              y={(BASEMENT_STAIR_ZONE.topZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5}
+              textAnchor="middle"
+              fill="#d8c6a5"
+              fontSize="0.45"
+            >
+              STAIRS UP
+            </text>
+          </g>
+        )}
 
         {/* Walls */}
         {walls.map((w) => (
@@ -220,7 +285,7 @@ function FloorBlueprint({
                 strokeWidth="0.28"
                 strokeLinecap="round"
               />
-              {!isUnlocked && (
+              {(!isUnlocked || d.id === 'door_cellar') && (
                 <text
                   x={d.id === 'door_attic' ? mx - 0.55 : mx}
                   y={d.id === 'door_attic' ? mz + 0.16 : mz - 0.45}
@@ -232,9 +297,11 @@ function FloorBlueprint({
                 >
                   {d.id === 'door_escape'
                     ? 'EXIT (4 LOCKS)'
-                    : d.lockedBy === 'study_key'
-                      ? 'Study Key'
-                      : 'Cutters'}
+                    : d.id === 'door_cellar'
+                      ? 'Cellar Door'
+                      : d.lockedBy === 'study_key'
+                        ? 'Study Key'
+                        : 'Cutters'}
                 </text>
               )}
             </g>
@@ -332,7 +399,7 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
       data-testid="house-map-modal"
       className="fixed inset-0 z-30 flex items-center justify-center bg-[#06070b]/86 p-3"
     >
-      <div className="w-full max-w-4xl stitch-panel-strong rounded-md p-4">
+      <div className="w-full max-w-5xl max-h-[94vh] overflow-y-auto stitch-panel-strong rounded-md p-4">
         <div className="flex items-center justify-between border-b border-[#d4a64a]/20 pb-2.5 mb-3">
           <div>
             <h2 className="font-display text-lg font-bold tracking-wider uppercase text-[#f3ece0]">
@@ -352,10 +419,11 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
           </button>
         </div>
 
-        {/* Side-by-side 2-Floor Blueprints */}
+        {/* Main levels and the newly accessible basement cellar */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <FloorBlueprint floor={0} hud={hud} />
           <FloorBlueprint floor={1} hud={hud} />
+          <FloorBlueprint floor={-1} hud={hud} />
         </div>
 
         {/* Compact Legend & Full 7-Tool Tracker */}
