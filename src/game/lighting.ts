@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import {
   FLOOR_0_Y,
   FLOOR_1_Y,
+  FLOOR_B1_Y,
   HOUSE_DOORS,
   HOUSE_OBSTACLES,
   HOUSE_ROOMS,
@@ -19,29 +20,32 @@ interface PracticalLightDef {
 }
 
 const PRACTICAL_LIGHTS: PracticalLightDef[] = [
-  { position: [0.0, 2.92, 6.5], color: 0xffb568, intensity: 1.65, range: 9.5 },
-  { position: [0.2, 6.52, 4.2], color: 0xb9c9e8, intensity: 0.95, range: 8.5 },
-  { position: [-9.55, 0.72, -3.0], color: 0xff6f32, intensity: 1.45, range: 7.0 },
-  { position: [7.8, -2.05, 7.1], color: 0xffad63, intensity: 1.45, range: 8.0 },
+  { position: [0.0, 3.32, 9.2], color: 0xffb568, intensity: 1.85, range: 13.0 },
+  { position: [0.2, 7.62, 6.4], color: 0xb9c9e8, intensity: 1.15, range: 12.5 },
+  { position: [-14.6, 0.72, -4.4], color: 0xff6f32, intensity: 1.75, range: 10.5 },
+  { position: [9.2, -1.96, 9.2], color: 0xffad63, intensity: 1.75, range: 12.0 },
+  // Slot 4: Granny's forged-iron Oil Lantern (dynamically synced each frame)
+  { position: [-10.2, 1.25, -6.4], color: 0xff9a44, intensity: 1.45, range: 7.5 },
 ];
 
 const SKYLIGHTS: PracticalLightDef[] = [
-  { position: [-0.7, 3.3, 3.3], color: 0xffd39a, intensity: 0.72, range: 6.8 },
-  { position: [0.2, 6.98, -1.6], color: 0x9dbce8, intensity: 0.82, range: 7.5 },
+  { position: [-1.0, 3.85, 5.2], color: 0xffd39a, intensity: 0.85, range: 9.2 },
+  { position: [0.2, 8.2, -2.4], color: 0x9dbce8, intensity: 0.95, range: 10.5 },
 ];
 
 /** Floor/roof slabs are raycast occluders too, preventing light crossing floors. */
 const RAYCAST_SLABS = [
-  // Ground slab pieces mirror the opening beneath the main staircase.
-  { minX: -11.2, maxX: 1.75, minY: -0.2, maxY: 0.0, minZ: -8.2, maxZ: 12.2 },
-  { minX: 3.65, maxX: 11.2, minY: -0.2, maxY: 0.0, minZ: -8.2, maxZ: 12.2 },
-  { minX: 1.75, maxX: 3.65, minY: -0.2, maxY: 0.0, minZ: -8.2, maxZ: -5.4 },
-  { minX: 1.75, maxX: 3.65, minY: -0.2, maxY: 0.0, minZ: -2.2, maxZ: 12.2 },
-  { minX: -11.0, maxX: 1.4, minY: 3.4, maxY: 3.6, minZ: -8.2, maxZ: 12.2 },
-  { minX: 1.4, maxX: 11.4, minY: 3.4, maxY: 3.6, minZ: 1.8, maxZ: 12.2 },
-  { minX: 1.4, maxX: 11.4, minY: 3.4, maxY: 3.6, minZ: -8.2, maxZ: -5.5 },
-  { minX: 4.0, maxX: 11.2, minY: 3.4, maxY: 3.6, minZ: -5.65, maxZ: 1.85 },
-  { minX: -11.5, maxX: 11.5, minY: 7.1, maxY: 7.4, minZ: -8.5, maxZ: 12.5 },
+  // Ground slab pieces mirror the parallel cellar stair opening (x: 2.6..5.2, z: -8.3..2.4).
+  { minX: -16.2, maxX: 2.6, minY: -0.2, maxY: 0.0, minZ: -12.2, maxZ: 18.2 },
+  { minX: 5.2, maxX: 16.2, minY: -0.2, maxY: 0.0, minZ: -12.2, maxZ: 18.2 },
+  { minX: 2.6, maxX: 5.2, minY: -0.2, maxY: 0.0, minZ: -12.2, maxZ: -8.3 },
+  { minX: 2.6, maxX: 5.2, minY: -0.2, maxY: 0.0, minZ: 2.4, maxZ: 18.2 },
+  // Disjoint upper floor slabs (zero overlap, matching makeUpperSlab and isUpperFloorAt).
+  { minX: -16.2, maxX: 2.0, minY: 4.0, maxY: 4.2, minZ: -12.2, maxZ: 18.2 },
+  { minX: 2.0, maxX: 16.2, minY: 4.0, maxY: 4.2, minZ: 2.8, maxZ: 18.2 },
+  { minX: 2.0, maxX: 16.2, minY: 4.0, maxY: 4.2, minZ: -12.2, maxZ: -8.2 },
+  { minX: 5.6, maxX: 16.2, minY: 4.0, maxY: 4.2, minZ: -8.2, maxZ: 2.8 },
+  { minX: -16.7, maxX: 16.7, minY: 8.3, maxY: 8.6, minZ: -12.7, maxZ: 18.7 },
 ];
 
 const RAYCAST_WALLS = [...HOUSE_WALLS, ...HOUSE_OBSTACLES, ...RAYCAST_SLABS];
@@ -60,14 +64,19 @@ function windowPortal(win: HouseWindowDef): PracticalLightDef {
   const tMid = spanAlongX
     ? (wall.minZ + wall.maxZ) * 0.5
     : (wall.minX + wall.maxX) * 0.5;
-  const upper = win.y0 > 3.0;
+  const wallHalfT = spanAlongX
+    ? (wall.maxZ - wall.minZ) * 0.5
+    : (wall.maxX - wall.minX) * 0.5;
+  const inwardOffset = wallHalfT + 0.05;
+  const basement = win.y0 < 0;
+  const upper = win.y0 > 3.9;
   return {
     position: spanAlongX
-      ? [aMid, yMid, tMid + win.inwardZ * 0.14]
-      : [tMid + win.inwardX * 0.14, yMid, aMid],
-    color: upper ? 0x9dbce8 : 0x8da9d2,
-    intensity: upper ? 1.05 : 0.9,
-    range: upper ? 7.8 : 7.2,
+      ? [aMid, yMid, tMid + win.inwardZ * inwardOffset]
+      : [tMid + win.inwardX * inwardOffset, yMid, aMid],
+    color: basement ? 0x7699c9 : upper ? 0x9dbce8 : 0x8da9d2,
+    intensity: basement ? 0.46 : upper ? 1.1 : 0.95,
+    range: basement ? 6.8 : upper ? 10.6 : 9.8,
   };
 }
 
@@ -99,14 +108,18 @@ function roomBoundsForWindow(win: HouseWindowDef, aMid: number): {
   minZ: number;
   maxZ: number;
 } {
-  const upper = win.y0 > 3.0;
+  if (win.wallId.startsWith('b_cellar_')) {
+    const cellar = HOUSE_ROOMS.find((candidate) => candidate.id === 'basement')!;
+    return { minX: cellar.minX, maxX: cellar.maxX, minZ: cellar.minZ, maxZ: cellar.maxZ };
+  }
+  const upper = win.y0 > 3.9;
   let roomId = 'foyer';
   if (win.wallId === 'ext_north') {
-    roomId = aMid < -4 ? (upper ? 'master_bed' : 'parlor') : aMid > 4 ? (upper ? 'attic' : 'study') : upper ? 'upper_landing' : 'foyer';
+    roomId = aMid < -5.8 ? (upper ? 'master_bed' : 'parlor') : aMid > 5.8 ? (upper ? 'attic' : 'study') : upper ? 'upper_landing' : 'foyer';
   } else if (win.wallId === 'ext_west') {
-    roomId = aMid > 2 ? (upper ? 'master_bed' : 'guest_bed') : upper ? 'master_bed' : 'parlor';
+    roomId = aMid > 3.0 ? (upper ? 'master_bed' : 'guest_bed') : upper ? 'master_bed' : 'parlor';
   } else if (win.wallId === 'ext_east') {
-    roomId = upper ? 'attic' : aMid > 2 ? 'kitchen' : 'study';
+    roomId = upper ? 'attic' : aMid > 3.0 ? 'kitchen' : 'study';
   } else {
     roomId = upper ? 'upper_landing' : 'foyer';
   }
@@ -122,13 +135,14 @@ function volumePortalFromWindow(win: HouseWindowDef): VolumePortalDef {
   const tMid = spanAlongX
     ? (wall.minZ + wall.maxZ) * 0.5
     : (wall.minX + wall.maxX) * 0.5;
-  const upper = win.y0 > 3.0;
+  const basement = win.y0 < 0;
+  const upper = win.y0 > 3.9;
   const bounds = roomBoundsForWindow(win, aMid);
   const tangentX = spanAlongX ? -0.28 : 0.24;
   const tangentZ = spanAlongX ? 0.0 : 0.28;
   const lightDirection = new THREE.Vector3(
     win.inwardX * 0.78 + tangentX,
-    -0.58,
+    basement ? -0.52 : -0.58,
     win.inwardZ * 0.78 + tangentZ,
   ).normalize();
   return {
@@ -140,51 +154,52 @@ function volumePortalFromWindow(win: HouseWindowDef): VolumePortalDef {
     normal: [-win.inwardX, 0, -win.inwardZ],
     lightDirection: lightDirection.toArray() as [number, number, number],
     halfU: Math.max(0.1, (win.a1 - win.a0) * 0.5 - 0.09),
-    halfV: Math.max(0.1, (win.y1 - win.y0) * 0.5 - 0.09),
-    range: upper ? 8.5 : 7.8,
-    intensity: upper ? 1.8 : 1.6,
-    color: new THREE.Color(upper ? 0xc7d8ee : 0xffd8a0),
+    halfV: Math.max(0.08, (win.y1 - win.y0) * 0.5 - 0.08),
+    range: basement ? 7.8 : upper ? 12.2 : 11.4,
+    intensity: basement ? 0.76 : upper ? 1.85 : 1.65,
+    color: new THREE.Color(basement ? 0x88acd8 : upper ? 0xc7d8ee : 0xffd8a0),
     boundsMin: [bounds.minX + 0.03, bounds.minZ + 0.03],
     boundsMax: [bounds.maxX - 0.03, bounds.maxZ - 0.03],
-    minY: upper ? FLOOR_1_Y : FLOOR_0_Y,
-    maxY: upper ? 7.2 : 3.5,
+    // Small negative margin below FLOOR_1_Y / FLOOR_0_Y prevents floating-point dropouts on floor slabs.
+    minY: basement ? FLOOR_B1_Y - 0.08 : upper ? FLOOR_1_Y - 0.08 : FLOOR_0_Y - 0.02,
+    maxY: basement ? -0.04 : upper ? 8.35 : 4.02,
   };
 }
 
 export const VOLUME_PORTALS: VolumePortalDef[] = [
   ...HOUSE_WINDOWS.map(volumePortalFromWindow),
   {
-    center: [-0.7, 3.3, 3.3],
+    center: [-1.0, 3.92, 5.2],
     uAxis: [1, 0, 0],
     vAxis: [0, 0, 1],
     normal: [0, 1, 0],
     lightDirection: [0.24, -1.0, 0.16],
-    halfU: 1.5,
-    halfV: 1.16,
-    range: 5.8,
-    intensity: 0.72,
+    halfU: 1.95,
+    halfV: 1.45,
+    range: 7.4,
+    intensity: 0.75,
     color: new THREE.Color(0xffd39a),
-    boundsMin: [-3.95, -7.95],
-    boundsMax: [3.95, 11.95],
-    minY: FLOOR_0_Y,
-    maxY: 3.4,
+    boundsMin: [-5.75, -11.95],
+    boundsMax: [5.75, 17.95],
+    minY: FLOOR_0_Y - 0.02,
+    maxY: 4.0,
   },
   {
-    center: [0.2, 6.98, -1.6],
+    center: [0.2, 8.22, -2.4],
     uAxis: [1, 0, 0],
     vAxis: [0, 0, 1],
     normal: [0, 1, 0],
     lightDirection: [-0.18, -1.0, 0.22],
-    halfU: 2.05,
-    halfV: 1.75,
-    range: 7.2,
-    intensity: 0.9,
+    halfU: 2.65,
+    halfV: 2.15,
+    range: 10.2,
+    intensity: 0.92,
     color: new THREE.Color(0x9dbce8),
-    boundsMin: [-3.95, -7.95],
-    boundsMax: [3.95, 11.95],
+    boundsMin: [-5.75, -11.95],
+    boundsMax: [5.75, 17.95],
     // The upper skylight intentionally lights the stairwell below as well.
-    minY: FLOOR_0_Y,
-    maxY: 7.4,
+    minY: FLOOR_0_Y - 0.02,
+    maxY: 8.35,
   },
 ];
 
@@ -436,19 +451,29 @@ if (uRtLowQuality < 0.5 && rtPortalDistance2 < 100000.0) {
   rtWindowFloorLight += rtEvaluateWindowFloor(vRtWorldPos, rtNormal, rtPortal2);
 }
 
-int rtPracticalIndex = 0;
-float rtPracticalDistance = 1000000.0;
+int rtPracticalIndex0 = 0;
+int rtPracticalIndex1 = 1;
+float rtPracticalDistance0 = 1000000.0;
+float rtPracticalDistance1 = 1000000.0;
 for (int i = 0; i < ${RT_PRACTICAL_COUNT}; i++) {
   vec3 delta = uRtPracticalPosition[i] - vRtWorldPos;
   float d2 = dot(delta, delta);
-  if (d2 < rtPracticalDistance) {
-    rtPracticalDistance = d2;
-    rtPracticalIndex = i;
+  if (d2 < rtPracticalDistance0) {
+    rtPracticalDistance1 = rtPracticalDistance0;
+    rtPracticalIndex1 = rtPracticalIndex0;
+    rtPracticalDistance0 = d2;
+    rtPracticalIndex0 = i;
+  } else if (d2 < rtPracticalDistance1) {
+    rtPracticalDistance1 = d2;
+    rtPracticalIndex1 = i;
   }
 }
 vec3 rtPracticalLight = vec3(0.0);
-if (rtPracticalDistance < 100000.0) {
-  rtPracticalLight = rtEvaluateLight(vRtWorldPos, rtNormal, uRtPracticalPosition[rtPracticalIndex], uRtPracticalRadiance[rtPracticalIndex], uRtPracticalRange[rtPracticalIndex], 0.18);
+if (rtPracticalDistance0 < 100000.0) {
+  rtPracticalLight += rtEvaluateLight(vRtWorldPos, rtNormal, uRtPracticalPosition[rtPracticalIndex0], uRtPracticalRadiance[rtPracticalIndex0], uRtPracticalRange[rtPracticalIndex0], 0.18);
+}
+if (rtPracticalDistance1 < 100000.0 && rtPracticalIndex1 != rtPracticalIndex0) {
+  rtPracticalLight += rtEvaluateLight(vRtWorldPos, rtNormal, uRtPracticalPosition[rtPracticalIndex1], uRtPracticalRadiance[rtPracticalIndex1], uRtPracticalRange[rtPracticalIndex1], 0.18);
 }
 
 outgoingLight += diffuseColor.rgb * (rtPortalLight + rtPracticalLight + rtWindowFloorLight);
@@ -457,6 +482,9 @@ outgoingLight += diffuseColor.rgb * (rtPortalLight + rtPracticalLight + rtWindow
 /** Shared uniforms and CPU-side door updates for the analytic raycast lighting. */
 export class RaycastLighting {
   readonly uniforms: Record<string, THREE.IUniform>;
+  private readonly basePracticalRadiance: THREE.Color[];
+  private powerRestored = false;
+  private lanternStunned = false;
 
   constructor() {
     const portalPosition = PORTAL_LIGHTS.map((light) => new THREE.Vector3(...light.position));
@@ -520,10 +548,20 @@ export class RaycastLighting {
     this.basePracticalRadiance = practicalRadiance.map((color) => color.clone());
   }
 
-  private readonly basePracticalRadiance: THREE.Color[];
-
   setLowQuality(lowQuality: boolean): void {
     this.uniforms.uRtLowQuality.value = lowQuality ? 1 : 0;
+  }
+
+  setPowerRestored(on: boolean): void {
+    this.powerRestored = on;
+  }
+
+  updateGrannyLantern(x: number, y: number, z: number, stunned: boolean): void {
+    const positions = this.uniforms.uRtPracticalPosition.value as THREE.Vector3[];
+    if (positions[4]) {
+      positions[4].set(x, y, z);
+    }
+    this.lanternStunned = stunned;
   }
 
   updateDoors(doors: DoorCollisionState[]): void {
@@ -548,14 +586,22 @@ export class RaycastLighting {
 
   updateFlicker(timeSeconds: number): void {
     const radiance = this.uniforms.uRtPracticalRadiance.value as THREE.Color[];
-    const foyerPulse = 0.96 + Math.sin(timeSeconds * 6.1) * 0.025 + Math.cos(timeSeconds * 11.4) * 0.015;
-    const upperPulse = 0.97 + Math.sin(timeSeconds * 2.3) * 0.012;
+    const powerScale = this.powerRestored ? 1.0 : 0.42;
+    const cellarScale = this.powerRestored ? 1.18 : 0.18;
+    const foyerPulse = (0.96 + Math.sin(timeSeconds * 6.1) * 0.025 + Math.cos(timeSeconds * 11.4) * 0.015) * powerScale;
+    const upperPulse = (0.97 + Math.sin(timeSeconds * 2.3) * 0.012) * (this.powerRestored ? 1.0 : 0.55);
     const firePulse = 0.9 + Math.sin(timeSeconds * 7.3) * 0.07 + Math.cos(timeSeconds * 13.1) * 0.04;
-    const cellarPulse = 0.92 + Math.sin(timeSeconds * 4.7) * 0.035 + Math.cos(timeSeconds * 9.3) * 0.02;
+    const cellarPulse = (0.92 + Math.sin(timeSeconds * 4.7) * 0.035 + Math.cos(timeSeconds * 9.3) * 0.02) * cellarScale;
+    const lanternPulse =
+      (0.88 + Math.sin(timeSeconds * 8.1) * 0.08 + Math.cos(timeSeconds * 14.3) * 0.05) *
+      (this.lanternStunned ? 0.35 : 1.0);
     radiance[0].copy(this.basePracticalRadiance[0]).multiplyScalar(foyerPulse);
     radiance[1].copy(this.basePracticalRadiance[1]).multiplyScalar(upperPulse);
     radiance[2].copy(this.basePracticalRadiance[2]).multiplyScalar(firePulse);
     radiance[3].copy(this.basePracticalRadiance[3]).multiplyScalar(cellarPulse);
+    if (radiance[4]) {
+      radiance[4].copy(this.basePracticalRadiance[4]).multiplyScalar(lanternPulse);
+    }
   }
 }
 

@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BASEMENT_STAIR_ZONE,
+  BREAKER_BOX_POS,
   FLOOR_0_Y,
   FLOOR_1_Y,
   FLOOR_B1_Y,
   GRANNY_RADIUS,
+  GRANNY_SPAWN,
   HIDING_SPOTS,
   HOUSE_COLLIDERS,
   HOUSE_CONTAINERS,
@@ -14,8 +16,11 @@ import {
   HOUSE_ROOMS,
   HOUSE_WALLS,
   HOUSE_WAYPOINTS,
+  HOUSE_WINDOWS,
+  INITIAL_BATTERY_PICKUPS,
   PLAYER_RADIUS,
   PLAYER_SPAWN,
+  STAIR_ZONE,
   getRoomAtPosition,
 } from './levelData';
 import {
@@ -23,6 +28,7 @@ import {
   getDoorAABB,
   groundHeightAt,
   hasLineOfSight,
+  isUpperFloorAt,
   moveCircleWithCollisions,
   resolveCircleWallCollisions,
   segmentIntersectsAABB,
@@ -31,6 +37,7 @@ import {
   createInitialGrannyState,
   findWaypointPath,
   stepGrannyAI,
+  stunGranny,
 } from './ai';
 import {
   clampTouchLookDelta,
@@ -62,23 +69,23 @@ test('player spawn is clear of walls and has open path through bedroom door to f
     'Spawn should not overlap any wall',
   );
 
-  // Check clear LOS from doorway center (-4, 5.4) into Foyer (0, 5.4)
+  // Check clear LOS from doorway center (-5.8, 7.8) into Foyer (0, 7.8)
   const los = hasLineOfSight(
-    -4.5,
+    -7.0,
     1.5,
-    5.4,
+    7.8,
     0.0,
     1.5,
-    5.4,
+    7.8,
     HOUSE_WALLS,
     makeDefaultDoors(),
   );
   assert.equal(los, true, 'Bedroom doorway to foyer should be open at spawn');
 
-  // Verify spawn yaw points cleanly out of bedroom toward doorway (-4, 5.4)
+  // Verify spawn yaw points cleanly out of bedroom toward doorway (-5.8, 7.8)
   const fwdX = -Math.sin(PLAYER_SPAWN.yaw);
   const fwdZ = -Math.cos(PLAYER_SPAWN.yaw);
-  const lookDist = 4.6;
+  const lookDist = 6.2;
   const spawnLos = hasLineOfSight(
     PLAYER_SPAWN.x,
     1.5,
@@ -101,90 +108,126 @@ test('bed hiding cameras stay above the floor and below the bed frame', () => {
       `${bed.name} camera must stay above the floor`,
     );
     assert.ok(
-      bed.hideY < bed.y + 0.49,
-      `${bed.name} camera must stay below the 0.49m frame underside`,
+      bed.hideY < bed.y + 0.6,
+      `${bed.name} camera must stay below the 0.60m frame underside`,
     );
   }
 });
 
-test('staircase smoothly interpolates floor elevation between Ground (0) and Upper (3.6)', () => {
-  const bottomY = groundHeightAt(2.8, 1.5, 0);
-  const midY = groundHeightAt(2.8, -2.0, 1.5);
-  const topY = groundHeightAt(2.8, -5.5, 3.2);
+test('staircase smoothly interpolates floor elevation between Ground (0) and Upper (4.2)', () => {
+  const centerX = (STAIR_ZONE.minX + STAIR_ZONE.maxX) * 0.5;
+  const midZ = (STAIR_ZONE.bottomZ + STAIR_ZONE.topZ) * 0.5;
+  const bottomY = groundHeightAt(centerX, STAIR_ZONE.bottomZ, 0);
+  const midY = groundHeightAt(centerX, midZ, FLOOR_1_Y * 0.5);
+  const topY = groundHeightAt(centerX, STAIR_ZONE.topZ, FLOOR_1_Y - 0.3);
   assert.equal(bottomY, FLOOR_0_Y);
-  assert.ok(midY > 1.5 && midY < 2.1, `Mid-stair height should be ~1.8, got ${midY}`);
+  assert.ok(
+    Math.abs(midY - FLOOR_1_Y * 0.5) < 0.15,
+    `Mid-stair height should be ~${FLOOR_1_Y * 0.5}, got ${midY}`,
+  );
   assert.equal(topY, FLOOR_1_Y);
 });
 
 test('under-stair space stays grounded and solid treads prevent phasing through the flight', () => {
-  assert.equal(groundHeightAt(2.8, -2.0, FLOOR_0_Y), FLOOR_0_Y);
-  assert.ok(groundHeightAt(2.8, -2.0, 1.8) > 1.5);
-  const blocked = resolveCircleWallCollisions(2.8, 0, -1.0, PLAYER_RADIUS, HOUSE_COLLIDERS, []);
-  assert.ok(Math.hypot(blocked.x - 2.8, blocked.z + 1.0) > 0.2, 'A player must not pass through a stair tread');
+  const centerX = (STAIR_ZONE.minX + STAIR_ZONE.maxX) * 0.5;
+  const midZ = (STAIR_ZONE.bottomZ + STAIR_ZONE.topZ) * 0.5;
+  assert.equal(groundHeightAt(centerX, midZ, FLOOR_0_Y), FLOOR_0_Y);
+  assert.ok(groundHeightAt(centerX, midZ, 2.0) > 1.8);
+  const step5 = HOUSE_COLLIDERS.find((box) => box.id === 'stair_main_step_5')!;
+  const blocked = resolveCircleWallCollisions(
+    centerX,
+    0,
+    (step5.minZ + step5.maxZ) * 0.5,
+    PLAYER_RADIUS,
+    HOUSE_COLLIDERS,
+    [],
+  );
+  assert.ok(
+    Math.hypot(blocked.x - centerX, blocked.z - (step5.minZ + step5.maxZ) * 0.5) > 0.15,
+    'A player must not pass through a stair tread',
+  );
 });
 
-test('cellar stairs beneath the main flight connect to the furnished basement', () => {
+test('cellar stairs run parallel beneath the main flight and connect to the furnished basement', () => {
+  assert.ok(
+    BASEMENT_STAIR_ZONE.topZ < BASEMENT_STAIR_ZONE.bottomZ &&
+      STAIR_ZONE.topZ < STAIR_ZONE.bottomZ,
+    'Cellar staircase must descend southward (+Z) parallel to the main staircase',
+  );
   const centerX = (BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5;
   const middleZ = (BASEMENT_STAIR_ZONE.topZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5;
   assert.ok(Math.abs(groundHeightAt(centerX, BASEMENT_STAIR_ZONE.topZ, 0)) < 0.001);
-  assert.ok(Math.abs(groundHeightAt(centerX, middleZ, -1.8) - FLOOR_B1_Y * 0.5) < 0.01);
+  assert.ok(Math.abs(groundHeightAt(centerX, middleZ, FLOOR_B1_Y * 0.5) - FLOOR_B1_Y * 0.5) < 0.01);
   assert.equal(groundHeightAt(centerX, BASEMENT_STAIR_ZONE.bottomZ, FLOOR_B1_Y), FLOOR_B1_Y);
+  // Stepping onto the bottom of the main stairs at z=2.3 must climb UP, not drop to cellar
+  assert.ok(groundHeightAt(3.9, STAIR_ZONE.bottomZ - 0.1, 0) >= 0, 'Main stairs base must stay above 0');
   let y = 0;
-  for (let z = BASEMENT_STAIR_ZONE.topZ; z >= BASEMENT_STAIR_ZONE.bottomZ; z -= 0.4) {
+  for (let z = BASEMENT_STAIR_ZONE.topZ; z <= BASEMENT_STAIR_ZONE.bottomZ; z += 0.4) {
     y = groundHeightAt(centerX, z, y);
   }
-  assert.ok(y <= -3.0, `Large-frame movement should still descend the cellar stairs, got y=${y}`);
-  assert.equal(groundHeightAt(8.0, 8.0, FLOOR_B1_Y), FLOOR_B1_Y);
-  assert.equal(getRoomAtPosition(8.0, FLOOR_B1_Y, 8.0).name, 'The Cellar');
+  assert.ok(y <= -3.5, `Large-frame movement should still descend the cellar stairs, got y=${y}`);
+  assert.equal(groundHeightAt(9.2, 8.6, FLOOR_B1_Y), FLOOR_B1_Y);
+  assert.equal(getRoomAtPosition(9.2, FLOOR_B1_Y, 8.6).name, 'The Cellar');
 });
 
-test('cellar door closes the under-stair opening and swings clear when opened', () => {
+test('cellar door sits behind the main stairs and swings clear when opened', () => {
   const cellar = makeDefaultDoors().find((door) => door.def.id === 'door_cellar')!;
-  const closed = moveCircleWithCollisions(0.6, -2.0, 2.0, -2.0, 0, PLAYER_RADIUS, HOUSE_WALLS, [cellar]);
-  assert.ok(closed.x < 1.0, `Closed cellar door should block its passage, got x=${closed.x}`);
+  assert.ok(cellar.def.hingeZ <= STAIR_ZONE.topZ, 'Cellar door must sit behind the north end of the main stairs');
+  const midX = cellar.def.hingeX + cellar.def.width * 0.5 * cellar.def.dir;
+  const closed = moveCircleWithCollisions(midX, cellar.def.hingeZ - 0.8, midX, cellar.def.hingeZ + 0.8, 0, PLAYER_RADIUS, HOUSE_WALLS, [cellar]);
+  assert.ok(closed.z < cellar.def.hingeZ, `Closed cellar door should block its rear passage, got z=${closed.z}`);
   cellar.openAmount = 1;
-  const opened = moveCircleWithCollisions(0.6, -2.0, 2.0, -2.0, 0, PLAYER_RADIUS, HOUSE_WALLS, [cellar]);
-  assert.ok(opened.x > 1.6, `Opened cellar door should allow entry, got x=${opened.x}`);
+  const opened = moveCircleWithCollisions(midX, cellar.def.hingeZ - 0.8, midX, cellar.def.hingeZ + 0.8, 0, PLAYER_RADIUS, HOUSE_WALLS, [cellar]);
+  assert.ok(opened.z > cellar.def.hingeZ + 0.2, `Opened cellar door should allow entry down the cellar stairs, got z=${opened.z}`);
 });
 
-test('attic door is on the north landing side of the upper stairwell railing', () => {
+test('attic door is offset onto the walkable upper landing clear of the stairwell void', () => {
   const attic = makeDefaultDoors().find((door) => door.def.id === 'door_attic')!;
   const doorBox = getDoorAABB(attic);
+  const doorMidZ = (doorBox.minZ + doorBox.maxZ) * 0.5;
   const southRail = HOUSE_WALLS.find((wall) => wall.id === 'u_rail_s')!;
-  const overlaps =
-    doorBox.minX < southRail.maxX && doorBox.maxX > southRail.minX &&
-    doorBox.minZ < southRail.maxZ && doorBox.maxZ > southRail.minZ;
-  assert.equal(overlaps, false, 'Attic doorway must not share space with the stair guardrail');
+  assert.equal(isUpperFloorAt(4.6, doorMidZ), true, 'Landing side of attic door must be solid floor, not stairwell void');
+  assert.equal(isUpperFloorAt(7.2, doorMidZ), true, 'Attic side of attic door must be solid floor');
+  assert.ok(doorBox.maxZ <= STAIR_ZONE.topZ, 'Attic doorway must sit north of the staircase opening on the landing');
   assert.ok(
     doorBox.maxZ < southRail.minZ,
     'Attic doorway belongs north of the stair rail, not on the south/wrong side',
   );
 });
 
+test('basement has top hopper windows fitting within the 4x4 portal shadow atlas', () => {
+  const cellarWins = HOUSE_WINDOWS.filter((w) => w.wallId.startsWith('b_cellar_'));
+  assert.ok(cellarWins.length >= 2, 'Basement should have small high windows');
+  for (const w of cellarWins) {
+    assert.ok(w.y1 <= -0.1 && w.y0 >= -1.2, 'Basement windows should sit near the top of the cellar walls');
+  }
+  assert.ok(HOUSE_WINDOWS.length + 2 <= 16, 'Total window + skylight portals must fit within 4x4 shadow atlas');
+});
+
 test('circle-vs-AABB collision prevents walking through exterior and interior walls', () => {
-  // Attempt to walk straight through west exterior wall at x = -11.1
-  const res = resolveCircleWallCollisions(-11.0, 0, 5.0, PLAYER_RADIUS, HOUSE_WALLS, []);
-  assert.ok(res.x >= -10.9 + PLAYER_RADIUS - 0.01, `Player pushed inside wall: ${res.x}`);
+  // Attempt to walk straight through west exterior wall at x = -16.0
+  const res = resolveCircleWallCollisions(-15.9, 0, 5.0, PLAYER_RADIUS, HOUSE_WALLS, []);
+  assert.ok(res.x >= -16.0 + PLAYER_RADIUS - 0.01, `Player pushed inside wall: ${res.x}`);
 });
 
 test('closed doors block passage and open door leaves remain solid', () => {
   const bedroom = makeDefaultDoors().find((door) => door.def.id === 'door_bedroom')!;
   bedroom.openAmount = 0;
   const closed = moveCircleWithCollisions(
-    -4.8,
-    5.4,
-    -3.2,
-    5.4,
+    -7.0,
+    7.8,
+    -4.5,
+    7.8,
     0,
     PLAYER_RADIUS,
     HOUSE_WALLS,
     [bedroom],
   );
-  assert.ok(closed.x < -4.0, `Closed door should block crossing, got x=${closed.x}`);
+  assert.ok(closed.x < -5.8, `Closed door should block crossing, got x=${closed.x}`);
 
   bedroom.openAmount = 1;
-  const leafCenterX = -4.0 - Math.sin(Math.PI * 0.48) * 0.8;
-  const leafCenterZ = 4.6 + Math.cos(Math.PI * 0.48) * 0.8;
+  const leafCenterX = bedroom.def.hingeX - Math.sin(Math.PI * 0.48) * (bedroom.def.width * 0.5);
+  const leafCenterZ = bedroom.def.hingeZ + Math.cos(Math.PI * 0.48) * (bedroom.def.width * 0.5);
   const pushed = resolveCircleWallCollisions(
     leafCenterX,
     0,
@@ -201,16 +244,16 @@ test('closed doors block passage and open door leaves remain solid', () => {
 
 test('swept movement cannot tunnel through thin walls or solid furniture', () => {
   const throughWall = moveCircleWithCollisions(
-    -3.0,
-    3.0,
-    -5.0,
-    3.0,
+    -4.5,
+    4.0,
+    -7.0,
+    4.0,
     0,
     PLAYER_RADIUS,
     HOUSE_WALLS,
     [],
   );
-  assert.ok(throughWall.x >= -3.85 + PLAYER_RADIUS - 0.01);
+  assert.ok(throughWall.x >= -5.6 + PLAYER_RADIUS - 0.01);
 
   const table = HOUSE_OBSTACLES.find((box) => box.id === 'ob_dining_table')!;
   const centerX = (table.minX + table.maxX) * 0.5;
@@ -230,23 +273,46 @@ test('swept movement cannot tunnel through thin walls or solid furniture', () =>
 });
 
 test('floor selection does not teleport mid-stair actors or flying decoys upstairs', () => {
-  assert.equal(groundHeightAt(2.8, 2.2, 2.0), FLOOR_0_Y);
-  assert.equal(groundHeightAt(-7.0, 0.0, 2.0), FLOOR_0_Y);
-  assert.equal(groundHeightAt(-7.0, 0.0, FLOOR_1_Y), FLOOR_1_Y);
+  assert.equal(groundHeightAt(3.9, 3.0, 2.2), FLOOR_0_Y);
+  assert.equal(groundHeightAt(-10.0, 0.0, 2.2), FLOOR_0_Y);
+  assert.equal(groundHeightAt(-10.0, 0.0, FLOOR_1_Y), FLOOR_1_Y);
 });
 
-test('waypoint graph connects spawn area to upper floor and locked areas once unlocked', () => {
+test('waypoint graph connects spawn area to upper floor, cellar, and locked rooms once unlocked', () => {
   const locked = new Set(['door_study', 'door_attic']);
-  const pathToUpper = findWaypointPath('g_bed_in', 'u_master_in', locked);
+  const pathToUpper = findWaypointPath('g_bed_in', 'u_master_c', locked);
   assert.ok(pathToUpper.includes('stair_mid'), 'Path to upper floor must traverse staircase');
-  assert.equal(pathToUpper[pathToUpper.length - 1], 'u_master_in');
+  assert.equal(pathToUpper[pathToUpper.length - 1], 'u_master_c');
 
-  // Study unreachable when locked, reachable when unlocked
-  const blockedStudy = findWaypointPath('g_foyer_s', 'g_study_in', locked);
-  assert.notEqual(blockedStudy[blockedStudy.length - 1], 'g_study_in');
+  const pathToCellar = findWaypointPath('g_foyer_m', 'b_cellar_c', locked);
+  assert.ok(pathToCellar.includes('b_stair_mid'), 'Path to cellar must traverse cellar staircase');
+  assert.equal(pathToCellar[pathToCellar.length - 1], 'b_cellar_c');
 
-  const openStudy = findWaypointPath('g_foyer_s', 'g_study_in', new Set());
-  assert.equal(openStudy[openStudy.length - 1], 'g_study_in');
+  // Study and Attic unreachable when locked, reachable when unlocked
+  const blockedStudy = findWaypointPath('g_foyer_s', 'g_study_c', locked);
+  assert.notEqual(blockedStudy[blockedStudy.length - 1], 'g_study_c');
+
+  const openStudy = findWaypointPath('g_foyer_s', 'g_study_c', new Set());
+  assert.equal(openStudy[openStudy.length - 1], 'g_study_c');
+
+  const blockedAttic = findWaypointPath('u_stair_top', 'u_attic_n', locked);
+  assert.notEqual(blockedAttic[blockedAttic.length - 1], 'u_attic_n');
+
+  const openAttic = findWaypointPath('u_stair_top', 'u_attic_n', new Set());
+  assert.equal(openAttic[openAttic.length - 1], 'u_attic_n');
+});
+
+test('Granny spawns inside the Ground Floor Living Parlor and actively patrols', () => {
+  const ai = createInitialGrannyState();
+  assert.equal(getRoomAtPosition(ai.x, ai.y, ai.z).id, 'parlor');
+  assert.equal(ai.behavior, 'patrol');
+  assert.ok(ai.path.includes('g_foyer_m'), 'Initial Granny path should bring her toward the Foyer');
+
+  const resolved = resolveCircleWallCollisions(ai.x, ai.y, ai.z, GRANNY_RADIUS, HOUSE_COLLIDERS, makeDefaultDoors());
+  assert.ok(
+    Math.hypot(resolved.x - GRANNY_SPAWN.x, resolved.z - GRANNY_SPAWN.z) < 0.05,
+    'Granny spawn must be clear of obstacles and walls',
+  );
 });
 
 test('Granny waypoint edges remain clear of solid furniture', () => {
@@ -285,24 +351,24 @@ test('Granny AI hears loud noises and enters investigate state', () => {
   const ai = createInitialGrannyState();
   ai.x = 0;
   ai.y = 0;
-  ai.z = 5.4;
+  ai.z = 7.8;
   ai.behavior = 'patrol';
 
   const res = stepGrannyAI(ai, {
     dt: 0.05,
     elapsed: 10,
     difficulty: 'normal',
-    playerX: -7.5,
+    playerX: -10.8,
     playerY: 0,
-    playerZ: 8.5,
+    playerZ: 12.6,
     playerCrouching: false,
     playerHidden: false,
     doors: makeDefaultDoors(),
     latestNoise: {
-      x: 7.5,
+      x: 10.0,
       y: 0,
-      z: 7.0,
-      radius: 16,
+      z: 7.8,
+      radius: 18,
       label: 'Shattered bottle',
       timestamp: 9.9,
     },
@@ -319,7 +385,7 @@ test('Granny AI spots non-hidden player in front cone, chases, winds up, and str
   ai.x = 0;
   ai.y = 0;
   ai.z = 4.0;
-  ai.yaw = 0; // Facing +Z toward (0, 0, 9)
+  ai.yaw = 0; // Facing +Z toward (0, 0, 10)
   ai.behavior = 'patrol';
 
   const doors = makeDefaultDoors();
@@ -329,7 +395,7 @@ test('Granny AI spots non-hidden player in front cone, chases, winds up, and str
     difficulty: 'normal',
     playerX: 0,
     playerY: 0,
-    playerZ: 9.0,
+    playerZ: 10.0,
     playerCrouching: false,
     playerHidden: false,
     doors,
@@ -346,7 +412,7 @@ test('Granny AI spots non-hidden player in front cone, chases, winds up, and str
     difficulty: 'normal',
     playerX: 0,
     playerY: 0,
-    playerZ: 5.2,
+    playerZ: 5.3,
     playerCrouching: false,
     playerHidden: false,
     doors,
@@ -365,7 +431,7 @@ test('Granny AI spots non-hidden player in front cone, chases, winds up, and str
       difficulty: 'normal',
       playerX: 0,
       playerY: 0,
-      playerZ: 5.2,
+      playerZ: 5.3,
       playerCrouching: false,
       playerHidden: false,
       doors,
@@ -375,6 +441,53 @@ test('Granny AI spots non-hidden player in front cone, chases, winds up, and str
     if (r.hitPlayer) hit = true;
   }
   assert.equal(hit, true, 'Granny windup should resolve into hit when player stays in range');
+});
+
+test('stunGranny immobilizes Granny during stun window before resuming patrol', () => {
+  const ai = createInitialGrannyState();
+  ai.x = 0;
+  ai.y = 0;
+  ai.z = 7.8;
+  stunGranny(ai, 2.0);
+  assert.equal(ai.behavior, 'stunned');
+  assert.equal(ai.stunTimer, 2.0);
+
+  const doors = makeDefaultDoors();
+  const mid = stepGrannyAI(ai, {
+    dt: 0.5,
+    elapsed: 2.0,
+    difficulty: 'normal',
+    playerX: 0,
+    playerY: 0,
+    playerZ: 8.8,
+    playerCrouching: false,
+    playerHidden: false,
+    doors,
+    latestNoise: null,
+    traps: [],
+  });
+  assert.equal(ai.behavior, 'stunned');
+  assert.equal(mid.hitPlayer, false);
+  assert.equal(ai.x, 0);
+  assert.equal(ai.z, 7.8);
+
+  // Advance past remaining 1.5s stun
+  for (let i = 0; i < 4; i++) {
+    stepGrannyAI(ai, {
+      dt: 0.5,
+      elapsed: 2.5 + i * 0.5,
+      difficulty: 'normal',
+      playerX: -10.8,
+      playerY: 0,
+      playerZ: 12.6,
+      playerCrouching: false,
+      playerHidden: false,
+      doors,
+      latestNoise: null,
+      traps: [],
+    });
+  }
+  assert.notEqual(ai.behavior, 'stunned');
 });
 
 test('Granny AI ignores hidden player when unseen and respects crouch stealth reduction', () => {
@@ -401,14 +514,14 @@ test('Granny AI ignores hidden player when unseen and respects crouch stealth re
   });
   assert.equal(ai.behavior, 'patrol');
 
-  // Crouching at 10m (outside normal crouchVisionRange of 7.2m, inside standing 14m)
+  // Crouching at 12m (outside normal crouchVisionRange of 8.8m, inside standing 16.5m)
   stepGrannyAI(ai, {
     dt: 0.05,
     elapsed: 2,
     difficulty: 'normal',
     playerX: 0,
     playerY: 0,
-    playerZ: 11.5,
+    playerZ: 14.0,
     playerCrouching: true,
     playerHidden: false,
     doors: makeDefaultDoors(),
@@ -418,9 +531,10 @@ test('Granny AI ignores hidden player when unseen and respects crouch stealth re
   assert.equal(ai.behavior, 'patrol');
 });
 
-test('all required escape tools exist in deterministic house containers', () => {
+test('all required escape tools, breaker fuse, and battery pickups exist across the manor', () => {
   const items = new Set(HOUSE_CONTAINERS.map((c) => c.initialItem).filter(Boolean));
   const required = [
+    'breaker_fuse',
     'study_key',
     'wire_cutters',
     'screwdriver',
@@ -432,20 +546,23 @@ test('all required escape tools exist in deterministic house containers', () => 
   for (const id of required) {
     assert.ok(items.has(id as never), `Missing required progression item: ${id}`);
   }
-  assert.ok(HOUSE_WAYPOINTS.length >= 16);
+  assert.ok(HOUSE_WAYPOINTS.length >= 36);
+  assert.ok(INITIAL_BATTERY_PICKUPS.length >= 4);
+  assert.equal(getRoomAtPosition(BREAKER_BOX_POS.x, BREAKER_BOX_POS.y, BREAKER_BOX_POS.z).id, 'basement');
   assert.ok(GRANNY_RADIUS > 0.3);
 });
 
-test('getRoomAtPosition maps ground and upper rooms accurately for the house map', () => {
+test('getRoomAtPosition maps enlarged ground, upper, and cellar rooms accurately', () => {
   assert.equal(HOUSE_ROOMS.length, 9);
   assert.equal(getRoomAtPosition(PLAYER_SPAWN.x, 0, PLAYER_SPAWN.z).id, 'guest_bed');
-  assert.equal(getRoomAtPosition(0, 0, 6.0).id, 'foyer');
-  assert.equal(getRoomAtPosition(-7.5, 0, -3.0).id, 'parlor');
-  assert.equal(getRoomAtPosition(7.5, 0, 7.0).id, 'kitchen');
-  assert.equal(getRoomAtPosition(7.5, 0, -2.5).id, 'study');
-  assert.equal(getRoomAtPosition(0, FLOOR_1_Y, 2.0).id, 'upper_landing');
-  assert.equal(getRoomAtPosition(-7.2, FLOOR_1_Y, 2.0).id, 'master_bed');
-  assert.equal(getRoomAtPosition(7.2, FLOOR_1_Y, 2.0).id, 'attic');
+  assert.equal(getRoomAtPosition(0, 0, 8.0).id, 'foyer');
+  assert.equal(getRoomAtPosition(-10.5, 0, -4.5).id, 'parlor');
+  assert.equal(getRoomAtPosition(10.5, 0, 10.0).id, 'kitchen');
+  assert.equal(getRoomAtPosition(10.5, 0, -4.5).id, 'study');
+  assert.equal(getRoomAtPosition(0, FLOOR_1_Y, 4.0).id, 'upper_landing');
+  assert.equal(getRoomAtPosition(-10.5, FLOOR_1_Y, 3.0).id, 'master_bed');
+  assert.equal(getRoomAtPosition(10.5, FLOOR_1_Y, 3.0).id, 'attic');
+  assert.equal(getRoomAtPosition(9.0, FLOOR_B1_Y, 8.0).id, 'basement');
 });
 
 test('computeJoystickVector handles deadzone, clamping, direction, and outer-ring sprint', () => {
@@ -487,5 +604,3 @@ test('multi-touch pointer helpers allow simultaneous touch buttons and deduplica
   assert.equal(isSyntheticMouseAfterTouch(2000, 1000), false);
   assert.equal(isSyntheticMouseAfterTouch(100, 0), false);
 });
-
-

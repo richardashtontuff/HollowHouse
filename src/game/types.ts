@@ -12,6 +12,7 @@ export type ItemId =
   | 'padlock_key'
   | 'safe_key'
   | 'master_key'
+  | 'breaker_fuse'
   | 'glass_bottle'
   | 'tin_mug';
 
@@ -97,6 +98,15 @@ export interface WorldItemPickup {
   collected: boolean;
 }
 
+export interface BatteryPickupDef {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  floor: HouseFloor;
+}
+
 export interface EscapeLocksState {
   planksRemoved: boolean; // requires crowbar
   wireCut: boolean;       // requires wire_cutters
@@ -119,7 +129,8 @@ export type GrannyBehaviorState =
   | 'chase'
   | 'windup'
   | 'attack'
-  | 'search';
+  | 'search'
+  | 'stunned';
 
 export interface Waypoint {
   id: string;
@@ -128,6 +139,8 @@ export interface Waypoint {
   z: number;
   floor: HouseFloor;
   neighbors: string[];
+  /** Optional door ID that must be unlocked to enter this node */
+  requiresUnlockedDoorId?: string;
 }
 
 export interface RoomDef {
@@ -161,11 +174,16 @@ export interface GrannyAIState {
   windupTimer: number;
   attackCooldown: number;
   patrolPauseTimer: number;
+  stunTimer: number;
   lastHeardTimestamp: number;
   spottedPlayer: boolean;
   sawPlayerHide: boolean;
   walkDistance: number;
   trapSpawnTimer: number;
+  stuckTimer: number;
+  lastProgressX: number;
+  lastProgressZ: number;
+  nudgeSign: number;
 }
 
 export interface HudSnapshot {
@@ -176,17 +194,21 @@ export interface HudSnapshot {
   maxDays: number;
   elapsedSeconds: number;
   stamina: number;
+  battery: number; // 0..100
   crouching: boolean;
   flashlightOn: boolean;
+  powerRestored: boolean;
+  grannyStunnedSeconds: number;
   hidingIn: string | null;
   trappedProgress: number; // >0 when caught in bear trap
   inventory: (ItemId | null)[];
   activeSlot: number;
   escapeLocks: EscapeLocksState;
+  objectiveHint: string;
   promptText: string | null;
   promptSubtext: string | null;
   noiseLevel: number; // 0..1
-  grannyAlert: 'calm' | 'listening' | 'hunting';
+  grannyAlert: 'calm' | 'listening' | 'hunting' | 'stunned';
   grannyDistance: number;
   dayBanner: string | null;
   toastText: string | null;

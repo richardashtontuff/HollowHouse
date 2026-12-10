@@ -1,10 +1,12 @@
 import {
+  BASEMENT_STAIR_ZONE,
+  BREAKER_BOX_POS,
   HIDING_SPOTS,
   HOUSE_CONTAINERS,
   HOUSE_DOORS,
   HOUSE_ROOMS,
   HOUSE_WALLS,
-  BASEMENT_STAIR_ZONE,
+  INITIAL_BATTERY_PICKUPS,
   INITIAL_LOOSE_PICKUPS,
   ITEM_DEFS,
   STAIR_ZONE,
@@ -21,6 +23,10 @@ const KEY_PROGRESSION_TOOLS: {
   id: ItemId;
   clearedCheck: (hud: HudSnapshot) => boolean;
 }[] = [
+  {
+    id: 'breaker_fuse',
+    clearedCheck: (h) => h.powerRestored,
+  },
   {
     id: 'study_key',
     clearedCheck: (h) => h.unlockedDoorIds.includes('door_study'),
@@ -55,29 +61,30 @@ const ROOM_LABEL_LAYOUT: Record<
   string,
   { x: number; z: number; lines: string[] }
 > = {
-  guest_bed: { x: -7.5, z: 6.4, lines: ['Guest Bedroom'] },
-  parlor: { x: -7.5, z: -2.8, lines: ['Living Parlor'] },
-  foyer: { x: -0.6, z: 6.2, lines: ['Foyer &', 'Grand Hall'] },
-  kitchen: { x: 7.3, z: 4.1, lines: ['Dining &', 'Kitchen'] },
-  study: { x: 7.4, z: -2.4, lines: ['Locked Study'] },
-  master_bed: { x: -7.4, z: 1.5, lines: ['Master Bedroom'] },
-  upper_landing: { x: -0.7, z: 5.5, lines: ['Upper', 'Gallery'] },
-  attic: { x: 7.6, z: 2.0, lines: ['Attic Trophy', 'Room'] },
-  basement: { x: 7.5, z: 6.6, lines: ['The Cellar'] },
+  guest_bed: { x: -11.0, z: 10.6, lines: ['Guest Bedroom'] },
+  parlor: { x: -11.0, z: -4.4, lines: ['Living Parlor'] },
+  foyer: { x: -0.9, z: 10.2, lines: ['Foyer &', 'Grand Hall'] },
+  kitchen: { x: 11.0, z: 9.2, lines: ['Dining &', 'Kitchen'] },
+  study: { x: 11.0, z: -4.6, lines: ['Locked Study'] },
+  master_bed: { x: -11.0, z: 3.2, lines: ['Master Bedroom'] },
+  upper_landing: { x: -0.9, z: 8.6, lines: ['Upper', 'Gallery'] },
+  attic: { x: 11.0, z: 2.2, lines: ['Attic Trophy', 'Room'] },
+  basement: { x: 10.4, z: 5.0, lines: ['The Cellar'] },
 };
 
 const CONTAINER_LABEL_LAYOUT: Record<
   string,
   { dx: number; dy: number; anchor: 'start' | 'middle' | 'end'; text: string }
 > = {
-  cont_nightstand: { dx: 0, dy: -0.72, anchor: 'middle', text: 'Nightstand' },
-  cont_parlor_chest: { dx: 0, dy: 0.96, anchor: 'middle', text: 'Parlor Chest' },
-  cont_kitchen_cab: { dx: -0.55, dy: 0.16, anchor: 'end', text: 'Counter' },
-  cont_study_desk: { dx: -0.55, dy: 0.16, anchor: 'end', text: 'Workbench' },
-  cont_study_safe: { dx: 0.55, dy: 0.16, anchor: 'start', text: 'Iron Safe' },
-  cont_master_dresser: { dx: 0.58, dy: 0.16, anchor: 'start', text: 'Dresser' },
-  cont_upper_vent: { dx: 0, dy: 0.98, anchor: 'middle', text: 'Wall Vent' },
-  cont_attic_crate: { dx: 0, dy: 0.98, anchor: 'middle', text: 'Attic Chest' },
+  cont_nightstand: { dx: 0, dy: -0.92, anchor: 'middle', text: 'Nightstand' },
+  cont_parlor_chest: { dx: 0, dy: 1.25, anchor: 'middle', text: 'Parlor Chest' },
+  cont_kitchen_cab: { dx: -0.75, dy: 0.22, anchor: 'end', text: 'Counter' },
+  cont_study_desk: { dx: -0.75, dy: 0.22, anchor: 'end', text: 'Workbench' },
+  cont_study_safe: { dx: 0.78, dy: 0.22, anchor: 'start', text: 'Iron Safe' },
+  cont_master_dresser: { dx: 0.78, dy: 0.22, anchor: 'start', text: 'Dresser' },
+  cont_upper_vent: { dx: 0, dy: 1.25, anchor: 'middle', text: 'Wall Vent' },
+  cont_attic_crate: { dx: -0.75, dy: 0.22, anchor: 'end', text: 'Attic Chest' },
+  cont_cellar_chest: { dx: 0, dy: -0.92, anchor: 'middle', text: 'Cellar Chest' },
 };
 
 function FloorBlueprint({
@@ -93,6 +100,7 @@ function FloorBlueprint({
   const containers = HOUSE_CONTAINERS.filter((c) => c.floor === floor);
   const spots = HIDING_SPOTS.filter((s) => s.floor === floor);
   const looseItems = INITIAL_LOOSE_PICKUPS.filter((p) => p.floor === floor);
+  const batteryCells = INITIAL_BATTERY_PICKUPS.filter((b) => b.floor === floor);
 
   return (
     <div className="bg-[#11151e] border border-[#4c4338]/80 rounded-md p-2.5 flex flex-col">
@@ -112,16 +120,16 @@ function FloorBlueprint({
       </div>
 
       <svg
-        viewBox="-12 -9 24 22.5"
+        viewBox="-17.5 -13.5 35 33"
         className="w-full max-h-[42vh] bg-[#0b1018] border border-[#2a3342] rounded"
         aria-label={floor === -1 ? 'Basement map' : floor === 0 ? 'Ground floor map' : 'Upper floor map'}
       >
         <defs>
-          <pattern id={`grid-${floor}`} width="2" height="2" patternUnits="userSpaceOnUse">
-            <path d="M 2 0 L 0 0 0 2" fill="none" stroke="#182233" strokeWidth="0.06" />
+          <pattern id={`grid-${floor}`} width="3" height="3" patternUnits="userSpaceOnUse">
+            <path d="M 3 0 L 0 0 0 3" fill="none" stroke="#182233" strokeWidth="0.08" />
           </pattern>
         </defs>
-        <rect x="-12" y="-9" width="24" height="22.5" fill={`url(#grid-${floor})`} />
+        <rect x="-17.5" y="-13.5" width="35" height="33" fill={`url(#grid-${floor})`} />
 
         {/* Room Regions */}
         {rooms.map((r) => {
@@ -136,17 +144,17 @@ function FloorBlueprint({
                 height={r.maxZ - r.minZ}
                 fill={isCurrent ? '#242938' : '#131b29'}
                 stroke={isCurrent ? '#d4a64a' : '#243147'}
-                strokeWidth={isCurrent ? 0.14 : 0.06}
+                strokeWidth={isCurrent ? 0.2 : 0.08}
               />
               {labelCfg &&
                 labelCfg.lines.map((line, lineIdx) => (
                   <text
                     key={lineIdx}
                     x={labelCfg.x}
-                    y={labelCfg.z + lineIdx * 0.8}
+                    y={labelCfg.z + lineIdx * 1.1}
                     textAnchor="middle"
                     fill={isCurrent ? '#f2d999' : '#6c80a1'}
-                    fontSize="0.66"
+                    fontSize="0.95"
                     fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
                     fontWeight="600"
                   >
@@ -158,100 +166,146 @@ function FloorBlueprint({
         })}
 
         {/* Grand staircase is only present on the two occupied house floors. */}
-        {floor !== -1 && <g>
-          <rect
-            x={STAIR_ZONE.minX}
-            y={STAIR_ZONE.topZ}
-            width={STAIR_ZONE.maxX - STAIR_ZONE.minX}
-            height={STAIR_ZONE.bottomZ - STAIR_ZONE.topZ}
-            fill="#1f1a18"
-            stroke="#5a4a3a"
-            strokeWidth="0.08"
-          />
-          {Array.from({ length: 9 }).map((_, idx) => {
-            const sy = STAIR_ZONE.topZ + 0.4 + idx * 0.72;
-            return (
-              <line
-                key={idx}
-                x1={STAIR_ZONE.minX + 0.15}
-                y1={sy}
-                x2={STAIR_ZONE.maxX - 0.15}
-                y2={sy}
-                stroke="#7a634b"
-                strokeWidth="0.08"
-              />
-            );
-          })}
-          <text
-            x={(STAIR_ZONE.minX + STAIR_ZONE.maxX) / 2}
-            y={(STAIR_ZONE.topZ + STAIR_ZONE.bottomZ) / 2 + 0.15}
-            textAnchor="middle"
-            fill="#c9b496"
-            fontSize="0.48"
-            fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
-          >
-            {floor === 0 ? 'STAIRS UP' : 'STAIRS'}
-          </text>
-        </g>}
-
-        {floor === 0 && (
+        {floor !== -1 && (
           <g>
             <rect
-              x={BASEMENT_STAIR_ZONE.minX}
-              y={BASEMENT_STAIR_ZONE.bottomZ}
-              width={BASEMENT_STAIR_ZONE.maxX - BASEMENT_STAIR_ZONE.minX}
-              height={BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ}
-              fill="#6e4931"
-              fillOpacity="0.18"
-              stroke="#d6aa6a"
-              strokeWidth="0.09"
-              strokeDasharray="0.18 0.12"
+              x={STAIR_ZONE.minX}
+              y={STAIR_ZONE.topZ}
+              width={STAIR_ZONE.maxX - STAIR_ZONE.minX}
+              height={STAIR_ZONE.bottomZ - STAIR_ZONE.topZ}
+              fill="#1f1a18"
+              stroke="#5a4a3a"
+              strokeWidth="0.1"
             />
+            {Array.from({ length: 10 }).map((_, idx) => {
+              const sy = STAIR_ZONE.topZ + 0.5 + idx * ((STAIR_ZONE.bottomZ - STAIR_ZONE.topZ - 1.0) / 9);
+              return (
+                <line
+                  key={idx}
+                  x1={STAIR_ZONE.minX + 0.2}
+                  y1={sy}
+                  x2={STAIR_ZONE.maxX - 0.2}
+                  y2={sy}
+                  stroke="#7a634b"
+                  strokeWidth="0.1"
+                />
+              );
+            })}
             <text
-              x={(BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5}
-              y={(BASEMENT_STAIR_ZONE.topZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5}
+              x={(STAIR_ZONE.minX + STAIR_ZONE.maxX) / 2}
+              y={floor === 0 ? STAIR_ZONE.bottomZ - 1.4 : (STAIR_ZONE.topZ + STAIR_ZONE.bottomZ) / 2 + 0.2}
               textAnchor="middle"
-              fill="#e4c38e"
-              fontSize="0.38"
+              fill="#c9b496"
+              fontSize="0.62"
+              fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
             >
-              CELLAR
+              {floor === 0 ? 'STAIRS UP ↑' : 'STAIRS'}
             </text>
           </g>
         )}
 
-        {floor === -1 && (
-          <g>
-            <rect
-              x={BASEMENT_STAIR_ZONE.minX}
-              y={BASEMENT_STAIR_ZONE.bottomZ}
-              width={BASEMENT_STAIR_ZONE.maxX - BASEMENT_STAIR_ZONE.minX}
-              height={BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ}
-              fill="#211a17"
-              stroke="#92785b"
-              strokeWidth="0.08"
-            />
-            {Array.from({ length: 7 }).map((_, index) => (
-              <line
-                key={index}
-                x1={BASEMENT_STAIR_ZONE.minX + 0.12}
-                y1={BASEMENT_STAIR_ZONE.bottomZ + 0.2 + index * (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ - 0.4) / 6}
-                x2={BASEMENT_STAIR_ZONE.maxX - 0.12}
-                y2={BASEMENT_STAIR_ZONE.bottomZ + 0.2 + index * (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ - 0.4) / 6}
-                stroke="#b89565"
-                strokeWidth="0.07"
+        {floor === 0 && (() => {
+          const cMinZ = Math.min(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+          const cMaxZ = Math.max(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+          return (
+            <g>
+              <rect
+                x={BASEMENT_STAIR_ZONE.minX}
+                y={cMinZ}
+                width={BASEMENT_STAIR_ZONE.maxX - BASEMENT_STAIR_ZONE.minX}
+                height={cMaxZ - cMinZ}
+                fill="#6e4931"
+                fillOpacity="0.18"
+                stroke="#d6aa6a"
+                strokeWidth="0.12"
+                strokeDasharray="0.26 0.16"
               />
-            ))}
-            <text
-              x={(BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5}
-              y={(BASEMENT_STAIR_ZONE.topZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5}
-              textAnchor="middle"
-              fill="#d8c6a5"
-              fontSize="0.45"
-            >
-              STAIRS UP
-            </text>
-          </g>
-        )}
+              <text
+                x={(BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5}
+                y={cMinZ + 2.3}
+                textAnchor="middle"
+                fill="#e4c38e"
+                fontSize="0.54"
+              >
+                CELLAR ↓
+              </text>
+            </g>
+          );
+        })()}
+
+        {floor === -1 && (() => {
+          const cMinZ = Math.min(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+          const cMaxZ = Math.max(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+          const spanZ = cMaxZ - cMinZ;
+          return (
+            <g>
+              <rect
+                x={BASEMENT_STAIR_ZONE.minX}
+                y={cMinZ}
+                width={BASEMENT_STAIR_ZONE.maxX - BASEMENT_STAIR_ZONE.minX}
+                height={spanZ}
+                fill="#211a17"
+                stroke="#92785b"
+                strokeWidth="0.1"
+              />
+              {Array.from({ length: 10 }).map((_, index) => (
+                <line
+                  key={index}
+                  x1={BASEMENT_STAIR_ZONE.minX + 0.18}
+                  y1={cMinZ + 0.35 + (index * (spanZ - 0.7)) / 9}
+                  x2={BASEMENT_STAIR_ZONE.maxX - 0.18}
+                  y2={cMinZ + 0.35 + (index * (spanZ - 0.7)) / 9}
+                  stroke="#b89565"
+                  strokeWidth="0.1"
+                />
+              ))}
+              <text
+                x={(BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5}
+                y={(cMinZ + cMaxZ) * 0.5}
+                textAnchor="middle"
+                fill="#d8c6a5"
+                fontSize="0.58"
+              >
+                STAIRS UP ↑
+              </text>
+
+              {/* Cellar Breaker Box Marker */}
+              <g transform={`translate(${BREAKER_BOX_POS.x + 0.45}, ${BREAKER_BOX_POS.z})`}>
+                <rect
+                  x="-0.65"
+                  y="-0.65"
+                  width="1.3"
+                  height="1.3"
+                  rx="0.18"
+                  fill={hud.powerRestored ? '#163826' : '#132a36'}
+                  stroke={hud.powerRestored ? '#52cf88' : '#48b8d0'}
+                  strokeWidth="0.14"
+                />
+                <text
+                  x="0"
+                  y="0.24"
+                  textAnchor="middle"
+                  fill={hud.powerRestored ? '#8ff2b8' : '#7ae2f5'}
+                  fontSize="0.68"
+                  fontWeight="700"
+                >
+                  ⚡
+                </text>
+                <text
+                  x="1.05"
+                  y="0.2"
+                  textAnchor="start"
+                  fill={hud.powerRestored ? '#8ff2b8' : '#7ae2f5'}
+                  fontSize="0.62"
+                  fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
+                  fontWeight="700"
+                >
+                  {hud.powerRestored ? 'Power ON' : 'Breaker Box'}
+                </text>
+              </g>
+            </g>
+          );
+        })()}
 
         {/* Walls */}
         {walls.map((w) => (
@@ -259,8 +313,8 @@ function FloorBlueprint({
             key={w.id}
             x={w.minX}
             y={w.minZ}
-            width={Math.max(0.18, w.maxX - w.minX)}
-            height={Math.max(0.18, w.maxZ - w.minZ)}
+            width={Math.max(0.24, w.maxX - w.minX)}
+            height={Math.max(0.24, w.maxZ - w.minZ)}
             fill={w.material === 'railing' ? '#705840' : '#9fb3d1'}
           />
         ))}
@@ -282,16 +336,16 @@ function FloorBlueprint({
                 x2={x2}
                 y2={z2}
                 stroke={isUnlocked ? '#6ec488' : '#e05a4f'}
-                strokeWidth="0.28"
+                strokeWidth="0.38"
                 strokeLinecap="round"
               />
               {(!isUnlocked || d.id === 'door_cellar') && (
                 <text
-                  x={d.id === 'door_attic' ? mx - 0.55 : mx}
-                  y={d.id === 'door_attic' ? mz + 0.16 : mz - 0.45}
-                  textAnchor={d.id === 'door_attic' ? 'end' : 'middle'}
-                  fill="#f08c84"
-                  fontSize="0.52"
+                  x={d.id === 'door_attic' ? mx + 0.75 : mx}
+                  y={d.id === 'door_attic' ? mz + 0.24 : d.id === 'door_cellar' ? mz - 0.72 : mz - 0.68}
+                  textAnchor={d.id === 'door_attic' ? 'start' : 'middle'}
+                  fill={d.id === 'door_cellar' ? '#e4c38e' : '#f08c84'}
+                  fontSize={d.id === 'door_cellar' ? '0.62' : '0.72'}
                   fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
                   fontWeight="700"
                 >
@@ -312,21 +366,21 @@ function FloorBlueprint({
         {spots.map((s) => (
           <g key={s.id} transform={`translate(${s.x}, ${s.z})`}>
             <rect
-              x="-0.4"
-              y="-0.4"
-              width="0.8"
-              height="0.8"
-              rx="0.12"
+              x="-0.6"
+              y="-0.6"
+              width="1.2"
+              height="1.2"
+              rx="0.16"
               fill="#193b47"
               stroke="#55adc7"
-              strokeWidth="0.09"
+              strokeWidth="0.12"
             />
             <text
               x="0"
-              y="0.18"
+              y="0.24"
               textAnchor="middle"
               fill="#b5e7f5"
-              fontSize="0.48"
+              fontSize="0.72"
               fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
               fontWeight="700"
             >
@@ -341,10 +395,25 @@ function FloorBlueprint({
             key={lp.uid}
             cx={lp.x}
             cy={lp.z}
-            r="0.25"
+            r="0.36"
             fill="#5bc489"
             stroke="#10291b"
-            strokeWidth="0.08"
+            strokeWidth="0.1"
+          />
+        ))}
+
+        {/* Battery Cells */}
+        {batteryCells.map((bc) => (
+          <rect
+            key={bc.id}
+            x={bc.x - 0.28}
+            y={bc.z - 0.28}
+            width="0.56"
+            height="0.56"
+            rx="0.1"
+            fill="#3ec4d8"
+            stroke="#0e2a33"
+            strokeWidth="0.09"
           />
         ))}
 
@@ -353,24 +422,24 @@ function FloorBlueprint({
           const opened = hud.openedContainerIds.includes(c.id);
           const lbl = CONTAINER_LABEL_LAYOUT[c.id] ?? {
             dx: 0,
-            dy: 0.95,
+            dy: 1.25,
             anchor: 'middle' as const,
             text: c.name,
           };
           return (
             <g key={c.id} transform={`translate(${c.x}, ${c.z})`}>
               <polygon
-                points="0,-0.44 0.44,0 0,0.44 -0.44,0"
+                points="0,-0.64 0.64,0 0,0.64 -0.64,0"
                 fill={opened ? '#272c36' : '#d4a64a'}
                 stroke={opened ? '#606878' : '#fff0c2'}
-                strokeWidth="0.09"
+                strokeWidth="0.12"
               />
               <text
                 x={lbl.dx}
                 y={lbl.dy}
                 textAnchor={lbl.anchor}
                 fill={opened ? '#6c7585' : '#f2d999'}
-                fontSize="0.48"
+                fontSize="0.68"
                 fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
               >
                 {lbl.text}
@@ -382,8 +451,8 @@ function FloorBlueprint({
         {/* Live Player Marker */}
         {hud.playerFloor === floor && (
           <g transform={`translate(${hud.playerX}, ${hud.playerZ})`}>
-            <circle r="0.6" fill="#f2c94c" fillOpacity="0.22" stroke="#f2c94c" strokeWidth="0.1" />
-            <circle r="0.3" fill="#f2c94c" stroke="#111318" strokeWidth="0.08" />
+            <circle r="0.88" fill="#f2c94c" fillOpacity="0.22" stroke="#f2c94c" strokeWidth="0.14" />
+            <circle r="0.42" fill="#f2c94c" stroke="#111318" strokeWidth="0.1" />
           </g>
         )}
       </svg>
@@ -397,9 +466,9 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
   return (
     <div
       data-testid="house-map-modal"
-      className="fixed inset-0 z-30 flex items-center justify-center bg-[#06070b]/86 p-3"
+      className="fixed inset-0 z-30 flex items-center justify-center bg-[#06070b]/90 p-3"
     >
-      <div className="w-full max-w-5xl max-h-[94vh] overflow-y-auto stitch-panel-strong rounded-md p-4">
+      <div className="w-full max-w-6xl max-h-[94vh] overflow-y-auto stitch-panel-strong rounded-md p-4">
         <div className="flex items-center justify-between border-b border-[#d4a64a]/20 pb-2.5 mb-3">
           <div>
             <h2 className="font-display text-lg font-bold tracking-wider uppercase text-[#f3ece0]">
@@ -407,7 +476,10 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
             </h2>
             <p className="text-xs font-ui text-[#b8aa96]">
               Location: <span className="text-[#e2b85e] font-semibold">{hud.roomName}</span> ·
-              Searched {hud.openedContainerIds.length}/{HOUSE_CONTAINERS.length} Containers
+              Searched {hud.openedContainerIds.length}/{HOUSE_CONTAINERS.length} Containers ·{' '}
+              <span className={hud.powerRestored ? 'text-[#7be39e]' : 'text-[#5cc8dc]'}>
+                Breaker {hud.powerRestored ? 'Online' : 'Offline'}
+              </span>
             </p>
           </div>
           <button
@@ -419,14 +491,14 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
           </button>
         </div>
 
-        {/* Main levels and the newly accessible basement cellar */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        {/* Main levels and the enlarged basement cellar */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
           <FloorBlueprint floor={0} hud={hud} />
           <FloorBlueprint floor={1} hud={hud} />
           <FloorBlueprint floor={-1} hud={hud} />
         </div>
 
-        {/* Compact Legend & Full 7-Tool Tracker */}
+        {/* Compact Legend & Full 8-Item Progression Tracker */}
         <div className="mt-3 pt-2.5 border-t border-[#3a332b] flex flex-col gap-2.5 font-ui">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#dfd6c5]">
             <span className="uppercase tracking-widest text-[#9f9382] text-[10px]">Legend:</span>
@@ -456,9 +528,13 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
               <span className="inline-block w-2.5 h-2.5 rounded-full bg-[#5bc489]" />
               Loose Decoy
             </span>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#3ec4d8]" />
+              Battery Cell
+            </span>
           </div>
 
-          <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5 text-[11px]">
+          <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 text-[11px]">
             {KEY_PROGRESSION_TOOLS.map((tool) => {
               const inBag = hud.inventory.includes(tool.id);
               const done = tool.clearedCheck(hud);

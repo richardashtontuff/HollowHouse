@@ -5,7 +5,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { VolumetricPass } from './VolumetricPass';
-import { createInitialGrannyState, stepGrannyAI } from './ai';
+import { createInitialGrannyState, stepGrannyAI, stunGranny } from './ai';
 import { HorrorAudio } from './audio';
 import { clampTouchLookDelta, isSyntheticMouseAfterTouch } from './inputMath';
 import {
@@ -17,15 +17,19 @@ import {
 } from './lighting';
 import {
   BASEMENT_STAIR_ZONE,
+  BREAKER_BOX_POS,
+  CEILING_Y,
   FLOOR_0_Y,
   FLOOR_1_Y,
   FLOOR_B1_Y,
   HIDING_SPOTS,
+  HOUSE_BOUNDS,
   HOUSE_COLLIDERS,
   HOUSE_CONTAINERS,
   HOUSE_DOORS,
   HOUSE_WALLS,
   HOUSE_WINDOWS,
+  INITIAL_BATTERY_PICKUPS,
   INITIAL_LOOSE_PICKUPS,
   ITEM_DEFS,
   PLAYER_EYE_CROUCH,
@@ -36,13 +40,16 @@ import {
   getRoomAtPosition,
 } from './levelData';
 import {
+  BuiltBreakerBox,
   BuiltContainer,
   BuiltDoor,
   BuiltHidingSpot,
   GrannyRig,
   buildArmchair,
+  buildBatteryCellMesh,
   buildBearTrap,
   buildBookshelf,
+  buildBreakerBoxRig,
   buildCandleCluster,
   buildChandelier,
   buildContainerRig,
@@ -61,6 +68,7 @@ import {
 } from './physics';
 import { HouseTextures, createHouseTextures } from './textures';
 import {
+  BatteryPickupDef,
   BearTrapState,
   Difficulty,
   EscapeLocksState,
@@ -69,7 +77,6 @@ import {
   HudSnapshot,
   ItemId,
   NoiseEvent,
-  WorldItemPickup,
 } from './types';
 
 // Zero-GC scratch vectors
@@ -110,10 +117,18 @@ interface ActivePickupInstance {
   containerId?: string;
 }
 
+interface ActiveBatteryInstance {
+  def: BatteryPickupDef;
+  mesh: THREE.Group;
+}
+
 type InteractTarget =
   | { kind: 'door'; door: DoorRuntime }
   | { kind: 'container'; cont: ContainerRuntime }
   | { kind: 'pickup'; pickup: ActivePickupInstance }
+  | { kind: 'battery'; battery: ActiveBatteryInstance }
+  | { kind: 'breaker_box' }
+  | { kind: 'trap'; trapId: string }
   | { kind: 'hiding'; spot: BuiltHidingSpot }
   | { kind: 'escape_lock'; lockType: keyof EscapeLocksState };
 
@@ -133,11 +148,10 @@ interface ContainerRuntime {
 
 const BEST_TIME_STORAGE_KEY = 'hollow_house_best_time_v1';
 
-// Bed rigs are 1.38m wide by 2.10m long. These bounds add a small peek margin
-// beyond the frame while keeping the camera in the under-bed hiding volume.
-const BED_PEEK_HALF_WIDTH = 0.86;
-const BED_PEEK_HALF_LENGTH = 1.22;
-const BED_PEEK_MOVE_SPEED = 0.55;
+// Enlarged bed rigs are 1.96m wide by 2.86m long.
+const BED_PEEK_HALF_WIDTH = 1.15;
+const BED_PEEK_HALF_LENGTH = 1.65;
+const BED_PEEK_MOVE_SPEED = 0.65;
 
 export class HouseEngine {
   private container: HTMLElement;
@@ -194,6 +208,8 @@ export class HouseEngine {
   private pitch = 0;
   private currentEyeHeight = PLAYER_EYE_STAND;
   private stamina = 100;
+  private battery = 100;
+  private powerRestored = false;
   private crouching = false;
   private flashlightOn = true;
   private hidingSpot: BuiltHidingSpot | null = null;
@@ -214,6 +230,9 @@ export class HouseEngine {
   private containers: ContainerRuntime[] = [];
   private hidingSpots: BuiltHidingSpot[] = [];
   private pickups = new Map<string, ActivePickupInstance>();
+  private batteryPickups = new Map<string, ActiveBatteryInstance>();
+  private breakerBoxRig!: BuiltBreakerBox;
+  private cellarBulbMat!: THREE.MeshStandardMaterial;
   private interactables: THREE.Object3D[] = [];
   private interactLookup = new Map<THREE.Object3D, InteractTarget>();
   private escapeLocks: EscapeLocksState = {
@@ -295,6 +314,31 @@ export class HouseEngine {
 
     if (autostart) {
       this.startNewGame(this.difficulty);
+      const params = new URLSearchParams(window.location.search);
+      const openIds = params.get('open')?.split(',').filter(Boolean) ?? [];
+      for (const id of openIds) {
+        const door = this.doors.find((d) => d.collision.def.id === id);
+        if (door) {
+          door.collision.locked = false;
+          door.collision.openAmount = 1;
+          door.targetOpen = 1;
+          door.built.pivot.rotation.y = door.collision.def.openSign * (Math.PI * 0.48);
+        }
+      }
+      const poseRaw = params.get('pose');
+      if (poseRaw) {
+        const parts = poseRaw.split(',').map(Number);
+        if (parts.length >= 4 && parts.every((n) => Number.isFinite(n))) {
+          this.px = parts[0];
+          this.py = parts[1];
+          this.pz = parts[2];
+          this.yaw = parts[3];
+          if (parts.length >= 5) this.pitch = parts[4];
+          this.syncCameraTransform(0);
+          this.emitHud();
+        }
+      }
+      this.volumetricPass?.invalidateShadows();
     } else {
       this.setPhase('title');
     }
@@ -359,13 +403,13 @@ export class HouseEngine {
     this.camera.add(this.viewmodelGroup);
 
     // Flashlight Spotlight attached to camera (dynamic GPU shadows + a faint volumetric shaft).
-    this.flashlight = new THREE.SpotLight(0xfff1d6, 10.5, 20, 0.43, 0.58, 1.65);
+    this.flashlight = new THREE.SpotLight(0xfff1d6, 11.5, 26, 0.44, 0.58, 1.45);
     this.flashlight.position.set(0.14, -0.06, -0.1);
     this.flashlightTarget.position.set(0, -0.04, -5);
     this.flashlight.castShadow = true;
-    this.flashlight.shadow.mapSize.set(this.isSoftwareGl ? 512 : 1024, this.isSoftwareGl ? 512 : 1024);
+    this.flashlight.shadow.mapSize.set(this.isSoftwareGl ? 256 : 1024, this.isSoftwareGl ? 256 : 1024);
     this.flashlight.shadow.camera.near = 0.2;
-    this.flashlight.shadow.camera.far = 18;
+    this.flashlight.shadow.camera.far = 24;
     this.flashlight.shadow.bias = -0.0012;
     this.flashlight.shadow.normalBias = 0.035;
     this.flashlight.shadow.radius = 2.0;
@@ -503,54 +547,54 @@ export class HouseEngine {
           float spGloss = clamp(1.0 - roughnessFactor * 1.12, 0.06, 0.92);
           float spSoft = 0.14 + roughnessFactor * 0.55;
           vec3 rtReflect = vec3(0.0);
-          float inCentralX = smoothstep(-4.02, -3.94, vSpWorldPos.x) * (1.0 - smoothstep(3.94, 4.02, vSpWorldPos.x));
-          float inParlorRoom = (1.0 - smoothstep(-4.02, -3.94, vSpWorldPos.x)) * (1.0 - smoothstep(1.94, 2.02, vSpWorldPos.z)) * step(vSpWorldPos.y, 3.45);
+          float inCentralX = smoothstep(-5.82, -5.74, vSpWorldPos.x) * (1.0 - smoothstep(5.74, 5.82, vSpWorldPos.x));
+          float inParlorRoom = (1.0 - smoothstep(-5.82, -5.74, vSpWorldPos.x)) * (1.0 - smoothstep(2.94, 3.02, vSpWorldPos.z)) * step(vSpWorldPos.y, 4.1);
 
           if (spR.y > 0.025 && inCentralX > 0.01) {
-            // 1. Foyer Leaded Skylight (y = 3.38, x in [-2.3, 0.9], z in [2.05, 4.55]) — strictly Ground Floor Central Hall
-            if (vSpWorldPos.y < 3.25) {
-              float tSky1 = (3.38 - vSpWorldPos.y) / spR.y;
-              if (tSky1 > 0.0 && tSky1 < 22.0) {
+            // 1. Foyer Leaded Skylight (y = 3.98, x in [-3.1, 1.1], z in [3.6, 6.8]) — strictly Ground Floor Central Hall
+            if (vSpWorldPos.y < 3.85) {
+              float tSky1 = (3.98 - vSpWorldPos.y) / spR.y;
+              if (tSky1 > 0.0 && tSky1 < 26.0) {
                 vec3 h1 = vSpWorldPos + spR * tSky1;
-                float mx1 = smoothstep(-2.3 - spSoft, -2.3 + spSoft, h1.x) * (1.0 - smoothstep(0.9 - spSoft, 0.9 + spSoft, h1.x));
-                float mz1 = smoothstep(2.05 - spSoft, 2.05 + spSoft, h1.z) * (1.0 - smoothstep(4.55 - spSoft, 4.55 + spSoft, h1.z));
-                float gx1 = abs(fract((h1.x + 2.3) * 1.8) - 0.5);
-                float gz1 = abs(fract((h1.z - 2.05) * 1.8) - 0.5);
+                float mx1 = smoothstep(-3.1 - spSoft, -3.1 + spSoft, h1.x) * (1.0 - smoothstep(1.1 - spSoft, 1.1 + spSoft, h1.x));
+                float mz1 = smoothstep(3.6 - spSoft, 3.6 + spSoft, h1.z) * (1.0 - smoothstep(6.8 - spSoft, 6.8 + spSoft, h1.z));
+                float gx1 = abs(fract((h1.x + 3.1) * 1.6) - 0.5);
+                float gz1 = abs(fract((h1.z - 3.6) * 1.6) - 0.5);
                 float lead1 = smoothstep(0.04, 0.11, min(gx1, gz1));
                 rtReflect += vec3(1.18, 0.96, 0.68) * mx1 * mz1 * mix(0.28, 1.0, lead1) * inCentralX * 1.15;
               }
             }
 
-            // 2. Upper Stairwell Skylight (y = 7.06, x in [-2.0, 2.4], z in [-3.5, 0.3])
-            // Visible on Upper Gallery (y >= 3.45) OR through the Ground Floor stairwell cutout (x in [1.4, 4.0], z in [-5.5, 1.8])
+            // 2. Upper Stairwell Skylight (y = 8.34, x in [-2.6, 3.0], z in [-4.7, -0.1])
+            // Visible on Upper Gallery (y >= 4.05) OR through the Ground Floor stairwell cutout (x in [2.0, 5.6], z in [-8.2, 2.8])
             float sky2Gate = inCentralX;
-            if (vSpWorldPos.y < 3.45) {
-              float tCut = (3.55 - vSpWorldPos.y) / spR.y;
+            if (vSpWorldPos.y < 4.05) {
+              float tCut = (4.1 - vSpWorldPos.y) / spR.y;
               vec3 hCut = vSpWorldPos + spR * tCut;
-              float inStairHole = smoothstep(1.42, 1.62, hCut.x) * (1.0 - smoothstep(3.88, 4.02, hCut.x))
-                                * smoothstep(-5.5, -5.2, hCut.z) * (1.0 - smoothstep(1.6, 1.85, hCut.z));
+              float inStairHole = smoothstep(2.02, 2.22, hCut.x) * (1.0 - smoothstep(5.48, 5.62, hCut.x))
+                                * smoothstep(-8.2, -7.9, hCut.z) * (1.0 - smoothstep(2.6, 2.85, hCut.z));
               sky2Gate *= inStairHole;
             }
             if (sky2Gate > 0.01) {
-              float tSky2 = (7.06 - vSpWorldPos.y) / spR.y;
-              if (tSky2 > 0.0 && tSky2 < 26.0) {
+              float tSky2 = (8.34 - vSpWorldPos.y) / spR.y;
+              if (tSky2 > 0.0 && tSky2 < 30.0) {
                 vec3 h2 = vSpWorldPos + spR * tSky2;
-                float mx2 = smoothstep(-2.0 - spSoft, -2.0 + spSoft, h2.x) * (1.0 - smoothstep(2.4 - spSoft, 2.4 + spSoft, h2.x));
-                float mz2 = smoothstep(-3.5 - spSoft, -3.5 + spSoft, h2.z) * (1.0 - smoothstep(0.3 - spSoft, 0.3 + spSoft, h2.z));
-                float gx2 = abs(fract((h2.x + 2.0) * 1.4) - 0.5);
-                float gz2 = abs(fract((h2.z + 3.5) * 1.4) - 0.5);
+                float mx2 = smoothstep(-2.6 - spSoft, -2.6 + spSoft, h2.x) * (1.0 - smoothstep(3.0 - spSoft, 3.0 + spSoft, h2.x));
+                float mz2 = smoothstep(-4.7 - spSoft, -4.7 + spSoft, h2.z) * (1.0 - smoothstep(-0.1 - spSoft, -0.1 + spSoft, h2.z));
+                float gx2 = abs(fract((h2.x + 2.6) * 1.2) - 0.5);
+                float gz2 = abs(fract((h2.z + 4.7) * 1.2) - 0.5);
                 float lead2 = smoothstep(0.04, 0.11, min(gx2, gz2));
                 rtReflect += vec3(0.92, 0.95, 1.08) * mx2 * mz2 * mix(0.3, 1.0, lead2) * sky2Gate * 0.95;
               }
             }
 
-            // 3. Foyer Chandelier 4-Candle Flame Specular Cluster (0, 2.92, 6.5) — Ground Floor Foyer
-            if (vSpWorldPos.y < 2.8) {
-              float tChand = (2.92 - vSpWorldPos.y) / spR.y;
-              if (tChand > 0.0 && tChand < 18.0) {
+            // 3. Foyer Chandelier 6-Candle Flame Specular Cluster (0, 3.32, 9.2) — Ground Floor Foyer
+            if (vSpWorldPos.y < 3.2) {
+              float tChand = (3.32 - vSpWorldPos.y) / spR.y;
+              if (tChand > 0.0 && tChand < 22.0) {
                 vec3 hc = vSpWorldPos + spR * tChand;
-                float dChand = length(hc.xz - vec2(0.0, 6.5));
-                float ringGlow = exp(-pow((dChand - 0.42) / (0.18 + roughnessFactor * 0.32), 2.0));
+                float dChand = length(hc.xz - vec2(0.0, 9.2));
+                float ringGlow = exp(-pow((dChand - 0.58) / (0.22 + roughnessFactor * 0.34), 2.0));
                 float flicker = 0.92 + 0.08 * sin(uShaderTime * 8.4);
                 rtReflect += vec3(1.55, 0.95, 0.42) * ringGlow * flicker * inCentralX * 1.1;
               }
@@ -559,32 +603,32 @@ export class HouseEngine {
 
           // 4. North Hall & South Sidelights Twilight Window Reflections — Central Hall/Gallery only
           if (abs(spR.z) > 0.04 && inCentralX > 0.01) {
-            float targetZ = spR.z < 0.0 ? -8.0 : 12.0;
+            float targetZ = spR.z < 0.0 ? -12.0 : 18.0;
             float tWin = (targetZ - vSpWorldPos.z) / spR.z;
-            if (tWin > 0.0 && tWin < 22.0) {
+            if (tWin > 0.0 && tWin < 30.0) {
               vec3 hw = vSpWorldPos + spR * tWin;
               if (spR.z < 0.0) {
-                float wx = smoothstep(-3.2 - spSoft, -3.2 + spSoft, hw.x) * (1.0 - smoothstep(0.8 - spSoft, 0.8 + spSoft, hw.x));
-                float wy = smoothstep(0.85 - spSoft, 0.85 + spSoft, hw.y) * (1.0 - smoothstep(3.0 - spSoft, 3.0 + spSoft, hw.y));
-                float mullion = smoothstep(0.03, 0.09, abs(hw.x + 1.2)) * smoothstep(0.03, 0.09, abs(hw.y - 1.92));
-                vec3 skyTint = mix(vec3(0.28, 0.38, 0.54), vec3(0.76, 0.86, 0.98), smoothstep(0.85, 2.8, hw.y));
+                float wx = smoothstep(-4.2 - spSoft, -4.2 + spSoft, hw.x) * (1.0 - smoothstep(1.2 - spSoft, 1.2 + spSoft, hw.x));
+                float wy = smoothstep(1.0 - spSoft, 1.0 + spSoft, hw.y) * (1.0 - smoothstep(3.5 - spSoft, 3.5 + spSoft, hw.y));
+                float mullion = smoothstep(0.03, 0.09, abs(hw.x + 1.5)) * smoothstep(0.03, 0.09, abs(hw.y - 2.25));
+                vec3 skyTint = mix(vec3(0.28, 0.38, 0.54), vec3(0.76, 0.86, 0.98), smoothstep(1.0, 3.3, hw.y));
                 rtReflect += skyTint * wx * wy * mix(0.25, 1.0, mullion) * inCentralX * 0.88;
-              } else if (vSpWorldPos.y < 3.45) {
-                float sxL = smoothstep(-3.2 - spSoft, -3.2 + spSoft, hw.x) * (1.0 - smoothstep(-1.4 - spSoft, -1.4 + spSoft, hw.x));
-                float sxR = smoothstep(1.4 - spSoft, 1.4 + spSoft, hw.x) * (1.0 - smoothstep(3.2 - spSoft, 3.2 + spSoft, hw.x));
-                float sy = smoothstep(0.95 - spSoft, 0.95 + spSoft, hw.y) * (1.0 - smoothstep(2.8 - spSoft, 2.8 + spSoft, hw.y));
+              } else if (vSpWorldPos.y < 4.05) {
+                float sxL = smoothstep(-4.6 - spSoft, -4.6 + spSoft, hw.x) * (1.0 - smoothstep(-2.0 - spSoft, -2.0 + spSoft, hw.x));
+                float sxR = smoothstep(2.0 - spSoft, 2.0 + spSoft, hw.x) * (1.0 - smoothstep(4.6 - spSoft, 4.6 + spSoft, hw.x));
+                float sy = smoothstep(1.1 - spSoft, 1.1 + spSoft, hw.y) * (1.0 - smoothstep(3.3 - spSoft, 3.3 + spSoft, hw.y));
                 rtReflect += vec3(0.55, 0.70, 0.92) * (sxL + sxR) * sy * inCentralX * 0.72;
               }
             }
           }
 
-          // 5. Parlor Fireplace Ember Reflection (x = -10.3, z in [-3.8, -2.2], y in [0.05, 1.05]) — Living Parlor only
+          // 5. Parlor Fireplace Ember Reflection (x = -14.8, z in [-5.8, -3.0], y in [0.05, 1.25]) — Living Parlor only
           if (spR.x < -0.04 && inParlorRoom > 0.01) {
-            float tFp = (-10.3 - vSpWorldPos.x) / spR.x;
-            if (tFp > 0.0 && tFp < 14.0) {
+            float tFp = (-14.8 - vSpWorldPos.x) / spR.x;
+            if (tFp > 0.0 && tFp < 18.0) {
               vec3 hfp = vSpWorldPos + spR * tFp;
-              float fz = smoothstep(-3.8 - spSoft, -3.8 + spSoft, hfp.z) * (1.0 - smoothstep(-2.2 - spSoft, -2.2 + spSoft, hfp.z));
-              float fy = smoothstep(0.02, 0.2, hfp.y) * (1.0 - smoothstep(0.8, 1.25, hfp.y));
+              float fz = smoothstep(-5.8 - spSoft, -5.8 + spSoft, hfp.z) * (1.0 - smoothstep(-3.0 - spSoft, -3.0 + spSoft, hfp.z));
+              float fy = smoothstep(0.02, 0.24, hfp.y) * (1.0 - smoothstep(0.95, 1.38, hfp.y));
               float fFlick = 0.88 + 0.12 * sin(uShaderTime * 11.2);
               rtReflect += vec3(1.65, 0.62, 0.16) * fz * fy * fFlick * inParlorRoom * 1.15;
             }
@@ -726,10 +770,10 @@ export class HouseEngine {
           '#include <opaque_fragment>',
           `
           // Architectural crevice occlusion only; no unoccluded ambient GI.
-          float spDistWallX = min(abs(abs(vSpWorldPos.x) - 4.0), abs(abs(vSpWorldPos.x) - 11.0));
-          float spDistWallZ = min(abs(vSpWorldPos.z + 8.0), min(abs(vSpWorldPos.z - 12.0), abs(vSpWorldPos.z - 2.0)));
+          float spDistWallX = min(abs(abs(vSpWorldPos.x) - 5.8), abs(abs(vSpWorldPos.x) - 16.0));
+          float spDistWallZ = min(abs(vSpWorldPos.z + 12.0), min(abs(vSpWorldPos.z - 18.0), abs(vSpWorldPos.z - 3.0)));
           float spDistCorner = min(spDistWallX, spDistWallZ);
-          float spHeightFloor = min(abs(vSpWorldPos.y), min(abs(vSpWorldPos.y - 3.6), abs(vSpWorldPos.y - 7.1)));
+          float spHeightFloor = min(abs(vSpWorldPos.y), min(abs(vSpWorldPos.y - 4.2), abs(vSpWorldPos.y - 8.4)));
           float spCreviceAo = mix(0.66, 1.0, smoothstep(0.0, 0.55, spDistCorner + spHeightFloor * 0.85));
           outgoingLight *= spCreviceAo;
           outgoingLight *= (1.0 + spEdgeRim * 1.35);
@@ -1036,22 +1080,22 @@ export class HouseEngine {
       uv.needsUpdate = true;
     };
 
-    // Ground floor slab is split around the cellar stair opening, eliminating
-    // coplanar floor surfaces that used to shimmer through the light beams.
+    // Ground floor slab is split around the cellar stair opening (x: 2.6..5.2, z: -8.3..2.4),
+    // eliminating coplanar surfaces that used to shimmer through the light beams.
     const addGroundSlabPiece = (width: number, depth: number, x: number, z: number) => {
       const piece = new THREE.Mesh(new THREE.BoxGeometry(width, 0.2, depth), woodMat);
       piece.position.set(x, -0.1, z);
+      piece.castShadow = true;
       piece.receiveShadow = true;
       this.scene.add(piece);
       this.occlusionMeshes.push(piece);
     };
-    addGroundSlabPiece(12.95, 20.4, -4.725, 2.0);
-    addGroundSlabPiece(7.55, 20.4, 7.425, 2.0);
-    addGroundSlabPiece(1.9, 2.8, 2.7, -6.8);
-    addGroundSlabPiece(1.9, 14.4, 2.7, 5.0);
+    addGroundSlabPiece(18.8, 30.4, -6.8, 3.0);
+    addGroundSlabPiece(11.0, 30.4, 10.7, 3.0);
+    addGroundSlabPiece(2.6, 3.9, 3.9, -10.25);
+    addGroundSlabPiece(2.6, 15.8, 3.9, 10.3);
 
-    // Foyer herringbone parquet is cut to match the cellar opening beneath the
-    // grand staircase, so no surface can shimmer across the stairwell void.
+    // Foyer herringbone parquet cut around the parallel cellar stair opening.
     const addParquetPatch = (width: number, depth: number, x: number, z: number) => {
       const patch = new THREE.Mesh(new THREE.PlaneGeometry(width, depth), parquetMat);
       patch.rotation.x = -Math.PI / 2;
@@ -1059,59 +1103,60 @@ export class HouseEngine {
       patch.receiveShadow = true;
       this.scene.add(patch);
     };
-    addParquetPatch(5.7, 19.8, -1.1, 2.0);
-    addParquetPatch(0.3, 19.8, 3.8, 2.0);
-    addParquetPatch(1.9, 2.5, 2.7, -6.65);
-    addParquetPatch(1.9, 14.1, 2.7, 4.85);
+    addParquetPatch(8.4, 30.0, -1.6, 3.0);
+    addParquetPatch(0.6, 30.0, 5.5, 3.0);
+    addParquetPatch(2.6, 3.7, 3.9, -10.15);
+    addParquetPatch(2.6, 15.6, 3.9, 10.2);
 
-    // Kitchen slate remains a single level surface; the cellar hatch is under
-    // the main flight, not in the kitchen.
-    const kTile = new THREE.Mesh(new THREE.PlaneGeometry(7.0, 10.0), tileMat);
+    // Kitchen slate floor (x: 5.8..16.0, z: 3.0..18.0)
+    const kTile = new THREE.Mesh(new THREE.PlaneGeometry(10.2, 15.0), tileMat);
     kTile.rotation.x = -Math.PI / 2;
-    kTile.position.set(7.5, 0.02, 7.0);
+    kTile.position.set(10.9, 0.02, 10.5);
     kTile.receiveShadow = true;
     this.scene.add(kTile);
 
-    // Parlor Ornate Persian Rug (offset +0.025 on Y)
-    const rug = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 5.4), rugMat);
+    // Parlor Ornate Persian Rug (x: -16..-5.8, z: -12..3)
+    const rug = new THREE.Mesh(new THREE.PlaneGeometry(5.8, 7.4), rugMat);
     rug.rotation.x = -Math.PI / 2;
-    rug.position.set(-7.5, 0.025, -3.0);
+    rug.position.set(-10.4, 0.025, -4.2);
     rug.receiveShadow = true;
     this.scene.add(rug);
 
-    // Upper Floor Slabs (Attic weathered plank tile map with uniform world-meter UVs)
+    // Upper Floor Slabs (strictly disjoint around stairwell hole x: 2.0..5.6, z: -8.2..2.8)
     const makeUpperSlab = (sx: number, sy: number, sz: number, px: number, py: number, pz: number) => {
       const geo = new THREE.BoxGeometry(sx, sy, sz);
-      scaleBoxUVs(geo, sx, sy, sz, 2.6, 2.6);
+      scaleBoxUVs(geo, sx, sy, sz, 3.2, 3.2);
       const m = new THREE.Mesh(geo, atticMat);
       m.position.set(px, py, pz);
+      m.castShadow = true;
       m.receiveShadow = true;
       this.scene.add(m);
       this.occlusionMeshes.push(m);
       return m;
     };
-    makeUpperSlab(12.4, 0.2, 20.4, -4.8, 3.5, 2.0);
-    makeUpperSlab(10.0, 0.2, 10.2, 6.4, 3.5, 6.9);
-    makeUpperSlab(10.0, 0.2, 2.7, 6.4, 3.5, -6.85);
-    makeUpperSlab(7.2, 0.2, 7.5, 7.6, 3.5, -1.9);
+    makeUpperSlab(18.2, 0.2, 30.4, -7.1, 4.1, 3.0);
+    makeUpperSlab(14.2, 0.2, 15.4, 9.1, 4.1, 10.5);
+    makeUpperSlab(14.2, 0.2, 4.0, 9.1, 4.1, -10.2);
+    makeUpperSlab(10.6, 0.2, 11.0, 10.9, 4.1, -2.7);
 
     // Upper Gallery Velvet Damask Rug
-    const upperRug = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 4.8), damaskRugMat);
+    const upperRug = new THREE.Mesh(new THREE.PlaneGeometry(3.6, 6.8), damaskRugMat);
     upperRug.rotation.x = -Math.PI / 2;
-    upperRug.position.set(-0.5, FLOOR_1_Y + 0.015, 5.2);
+    upperRug.position.set(-1.2, FLOOR_1_Y + 0.015, 8.2);
     upperRug.receiveShadow = true;
     this.scene.add(upperRug);
 
     // Upper Roof / Attic Ceiling + Luminous Leaded Skylight Coffer over Upper Gallery / Stairwell
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(23.0, 0.3, 21.0), ceilingMat);
-    roof.position.set(0, 7.25, 2.0);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(33.4, 0.3, 31.4), ceilingMat);
+    roof.position.set(0, CEILING_Y + 0.15, 3.0);
+    roof.castShadow = true;
     this.scene.add(roof);
     this.occlusionMeshes.push(roof);
 
     const skylightGroup = new THREE.Group();
-    skylightGroup.position.set(0.2, 7.06, -1.6);
+    skylightGroup.position.set(0.2, CEILING_Y - 0.06, -2.4);
     const skyGlass = new THREE.Mesh(
-      new THREE.PlaneGeometry(4.4, 3.8),
+      new THREE.PlaneGeometry(5.6, 4.6),
       new THREE.MeshStandardMaterial({
         map: this.textures.skylightMap,
         emissiveMap: this.textures.skylightMap,
@@ -1123,13 +1168,13 @@ export class HouseEngine {
     skyGlass.rotation.x = Math.PI / 2;
     skylightGroup.add(skyGlass);
     const cofferSides: [number, number, number, number][] = [
-      [0, -1.98, 4.72, 0.18],
-      [0, 1.98, 4.72, 0.18],
-      [-2.27, 0, 0.18, 4.14],
-      [2.27, 0, 0.18, 4.14],
+      [0, -2.39, 5.96, 0.22],
+      [0, 2.39, 5.96, 0.22],
+      [-2.89, 0, 0.22, 4.96],
+      [2.89, 0, 0.22, 4.96],
     ];
     for (const [cx, cz, cw, cd] of cofferSides) {
-      const trim = new THREE.Mesh(new THREE.BoxGeometry(cw, 0.24, cd), darkWoodMat);
+      const trim = new THREE.Mesh(new THREE.BoxGeometry(cw, 0.26, cd), darkWoodMat);
       trim.position.set(cx, -0.06, cz);
       skylightGroup.add(trim);
     }
@@ -1137,9 +1182,9 @@ export class HouseEngine {
 
     // Foyer Ceiling Illuminated Leaded Glass Coffer (visible in Foyer & Title Screen)
     const foyerCoffer = new THREE.Group();
-    foyerCoffer.position.set(-0.7, 3.38, 3.3);
+    foyerCoffer.position.set(-1.0, 3.98, 5.2);
     const foyerSkylightGlass = new THREE.Mesh(
-      new THREE.PlaneGeometry(3.2, 2.5),
+      new THREE.PlaneGeometry(4.2, 3.2),
       new THREE.MeshStandardMaterial({
         map: this.textures.skylightMap,
         emissiveMap: this.textures.skylightMap,
@@ -1151,110 +1196,112 @@ export class HouseEngine {
     foyerSkylightGlass.rotation.x = Math.PI / 2;
     foyerCoffer.add(foyerSkylightGlass);
     const fCofferBorders: [number, number, number, number][] = [
-      [0, -1.32, 3.44, 0.16],
-      [0, 1.32, 3.44, 0.16],
-      [-1.66, 0, 0.16, 2.8],
-      [1.66, 0, 0.16, 2.8],
+      [0, -1.68, 4.5, 0.2],
+      [0, 1.68, 4.5, 0.2],
+      [-2.18, 0, 0.2, 3.56],
+      [2.18, 0, 0.2, 3.56],
     ];
     for (const [cx, cz, cw, cd] of fCofferBorders) {
-      const beam = new THREE.Mesh(new THREE.BoxGeometry(cw, 0.18, cd), darkWoodMat);
-      beam.position.set(cx, -0.04, cz);
+      const beam = new THREE.Mesh(new THREE.BoxGeometry(cw, 0.22, cd), darkWoodMat);
+      beam.position.set(cx, -0.05, cz);
       foyerCoffer.add(beam);
     }
     this.scene.add(foyerCoffer);
 
-    // Grand Staircase Steps + Carpet Runner Treads (14 steps from Z=1.5 to Z=-5.5)
-    const stepCount = 14;
+    // Grand Staircase Steps + Carpet Runner Treads (18 steps from Z=2.4 to Z=-8.2, X=2.2..5.6)
+    const stepCount = 18;
     const stairDepth = (STAIR_ZONE.bottomZ - STAIR_ZONE.topZ) / stepCount;
     const stepRise = FLOOR_1_Y / stepCount;
-    const stepGeo = new THREE.BoxGeometry(2.4, stepRise, stairDepth + 0.04);
-    const runnerGeo = new THREE.BoxGeometry(1.16, 0.016, stairDepth + 0.05);
+    const stairCenterX = (STAIR_ZONE.minX + STAIR_ZONE.maxX) * 0.5;
+    const stairWidth = STAIR_ZONE.maxX - STAIR_ZONE.minX;
+    const stepGeo = new THREE.BoxGeometry(stairWidth, stepRise, stairDepth + 0.04);
+    const runnerGeo = new THREE.BoxGeometry(stairWidth * 0.48, 0.018, stairDepth + 0.05);
     for (let i = 0; i < stepCount; i++) {
       const sz = STAIR_ZONE.bottomZ - (i + 0.5) * stairDepth;
       const step = new THREE.Mesh(stepGeo, darkWoodMat);
-      step.position.set(2.8, (i + 0.5) * stepRise, sz);
+      step.position.set(stairCenterX, (i + 0.5) * stepRise, sz);
       step.receiveShadow = true;
       step.castShadow = true;
       const treadRunner = new THREE.Mesh(runnerGeo, runnerMat);
-      treadRunner.position.set(2.8, (i + 1) * stepRise + 0.008, sz);
+      treadRunner.position.set(stairCenterX, (i + 1) * stepRise + 0.009, sz);
       treadRunner.receiveShadow = true;
       this.scene.add(step, treadRunner);
     }
 
-    // A separate, properly enclosed stairwell descends from the kitchen into
-    // a furnished cellar. The ground slab and slate above are cut to the same
-    // footprint, so the treads never z-fight or appear to phase through light.
-    const cellarSteps = 14;
-    const cellarDepth = (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ) / cellarSteps;
+    // Parallel cellar stair flight directly underneath the grand staircase:
+    // enters behind the north end of the main stairs and descends southward (+Z).
+    const cellarCenterX = (BASEMENT_STAIR_ZONE.minX + BASEMENT_STAIR_ZONE.maxX) * 0.5;
+    const cellarWidth = BASEMENT_STAIR_ZONE.maxX - BASEMENT_STAIR_ZONE.minX;
+    const cellarSteps = 18;
+    const cellarDepth = (BASEMENT_STAIR_ZONE.bottomZ - BASEMENT_STAIR_ZONE.topZ) / cellarSteps;
     const cellarRise = -FLOOR_B1_Y / cellarSteps;
-    const cellarStepGeo = new THREE.BoxGeometry(1.3, 0.09, cellarDepth + 0.025);
-    const cellarRunnerGeo = new THREE.BoxGeometry(0.96, 0.014, cellarDepth + 0.03);
+    const cellarStepGeo = new THREE.BoxGeometry(cellarWidth, 0.1, cellarDepth + 0.03);
+    const cellarRunnerGeo = new THREE.BoxGeometry(cellarWidth - 0.44, 0.015, cellarDepth + 0.03);
     for (let i = 0; i < cellarSteps; i++) {
-      const z = BASEMENT_STAIR_ZONE.topZ - (i + 0.5) * cellarDepth;
+      const z = BASEMENT_STAIR_ZONE.topZ + (i + 0.5) * cellarDepth;
       const treadY = -(i + 0.5) * cellarRise;
       const tread = new THREE.Mesh(cellarStepGeo, darkWoodMat);
-      tread.position.set(2.7, treadY - 0.045, z);
+      tread.position.set(cellarCenterX, treadY - 0.05, z);
       tread.castShadow = true;
       tread.receiveShadow = true;
       const runner = new THREE.Mesh(cellarRunnerGeo, runnerMat);
-      runner.position.set(2.7, treadY + 0.01, z);
+      runner.position.set(cellarCenterX, treadY + 0.01, z);
       runner.receiveShadow = true;
       this.scene.add(tread, runner);
     }
 
     const railMat = new THREE.MeshStandardMaterial({ map: this.textures.wroughtIronMap, roughness: 0.58, metalness: 0.7 });
-    const cellarRailTopZ = BASEMENT_STAIR_ZONE.topZ - 0.8;
+    const cellarRailTopZ = BASEMENT_STAIR_ZONE.topZ + 0.55;
     const cellarRailTopY = FLOOR_B1_Y *
-      (BASEMENT_STAIR_ZONE.topZ - cellarRailTopZ) /
-      (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ) + 0.92;
-    const cellarRailBottomY = FLOOR_B1_Y + 0.92;
+      (cellarRailTopZ - BASEMENT_STAIR_ZONE.topZ) /
+      (BASEMENT_STAIR_ZONE.bottomZ - BASEMENT_STAIR_ZONE.topZ) + 0.96;
+    const cellarRailBottomY = FLOOR_B1_Y + 0.96;
     const railVerticalSpan = cellarRailTopY - cellarRailBottomY;
-    const railDepthSpan = cellarRailTopZ - BASEMENT_STAIR_ZONE.bottomZ;
+    const railDepthSpan = BASEMENT_STAIR_ZONE.bottomZ - cellarRailTopZ;
     const railLength = Math.hypot(railDepthSpan, railVerticalSpan);
-    for (const railX of [1.9, 3.5]) {
-      const handrail = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.075, railLength), railMat);
+    for (const railX of [2.67, 5.13]) {
+      const handrail = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.085, railLength), railMat);
       handrail.position.set(
         railX,
         (cellarRailTopY + cellarRailBottomY) * 0.5,
         (cellarRailTopZ + BASEMENT_STAIR_ZONE.bottomZ) * 0.5,
       );
-      handrail.rotation.x = -Math.atan2(railVerticalSpan, railDepthSpan);
+      handrail.rotation.x = Math.atan2(railVerticalSpan, railDepthSpan);
       handrail.castShadow = true;
       this.scene.add(handrail);
-      for (let i = 0; i <= 6; i++) {
-        const t = i / 6;
+      for (let i = 0; i <= 8; i++) {
+        const t = i / 8;
         const z = cellarRailTopZ + (BASEMENT_STAIR_ZONE.bottomZ - cellarRailTopZ) * t;
-        const y = cellarRailTopY + (cellarRailBottomY - cellarRailTopY) * t - 0.45;
-        const post = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.9, 0.055), railMat);
+        const y = cellarRailTopY + (cellarRailBottomY - cellarRailTopY) * t - 0.48;
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.96, 0.06), railMat);
         post.position.set(railX, y, z);
         post.castShadow = true;
         this.scene.add(post);
       }
     }
 
-    // Cellar floor and old-world furnishings: stone, damp plaster, dark oak,
-    // rusted iron, storage casks, a workbench and a coal boiler.
-    const cellarFloor = new THREE.Mesh(new THREE.BoxGeometry(8.82, 0.18, 17.34), tileMat);
-    cellarFloor.position.set(6.21, FLOOR_B1_Y - 0.09, 3.15);
+    // Enlarged Cellar Floor (x: 2.6..15.6, z: -8.35..17.55) and Old-World Furnishings
+    const cellarFloor = new THREE.Mesh(new THREE.BoxGeometry(13.25, 0.18, 26.2), tileMat);
+    cellarFloor.position.set(9.1, FLOOR_B1_Y - 0.09, 4.6);
     cellarFloor.receiveShadow = true;
     this.scene.add(cellarFloor);
     this.occlusionMeshes.push(cellarFloor);
 
     const cellarLampMetal = new THREE.MeshStandardMaterial({ color: 0x342b22, roughness: 0.72, metalness: 0.58 });
-    const cellarBulbMat = new THREE.MeshStandardMaterial({
+    this.cellarBulbMat = new THREE.MeshStandardMaterial({
       color: 0xffc27a,
       emissive: new THREE.Color(0xff842f),
-      emissiveIntensity: 1.7,
+      emissiveIntensity: 0.28,
       roughness: 0.28,
     });
-    const lampChain = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 1.38, 6), cellarLampMetal);
-    lampChain.position.set(7.8, -0.78, 7.1);
+    const lampChain = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 1.55, 6), cellarLampMetal);
+    lampChain.position.set(9.2, -0.88, 9.2);
     this.scene.add(lampChain);
-    const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.18, 0.26, 12, 1, true), cellarLampMetal);
-    shade.position.set(7.8, -1.62, 7.1);
+    const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.22, 0.32, 12, 1, true), cellarLampMetal);
+    shade.position.set(9.2, -1.78, 9.2);
     this.scene.add(shade);
-    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), cellarBulbMat);
-    bulb.position.set(7.8, -1.82, 7.1);
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.13, 10, 8), this.cellarBulbMat);
+    bulb.position.set(9.2, -1.96, 9.2);
     this.scene.add(bulb);
 
     const cellarWood = new THREE.MeshStandardMaterial({
@@ -1266,6 +1313,17 @@ export class HouseEngine {
     });
     const cellarIron = new THREE.MeshStandardMaterial({ color: 0x302d2a, metalness: 0.72, roughness: 0.72 });
     const cellarCanvas = new THREE.MeshStandardMaterial({ color: 0x423129, roughness: 0.98 });
+    const cellarBrick = new THREE.MeshStandardMaterial({
+      map: this.textures.brickHearthMap,
+      normalMap: this.textures.brickHearthNormal,
+      roughness: 0.95,
+      color: 0x7c746c,
+    });
+    const cellarBottleGlass = new THREE.MeshStandardMaterial({
+      color: 0x26442c,
+      roughness: 0.22,
+      metalness: 0.12,
+    });
     const addCellarBox = (size: [number, number, number], pos: [number, number, number], mat: THREE.Material) => {
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(...size), mat);
       mesh.position.set(...pos);
@@ -1275,61 +1333,157 @@ export class HouseEngine {
       return mesh;
     };
     const addCask = (x: number, z: number, scale = 1) => {
-      const cask = new THREE.Mesh(new THREE.CylinderGeometry(0.34 * scale, 0.3 * scale, 0.88 * scale, 12), cellarWood);
-      cask.position.set(x, FLOOR_B1_Y + 0.44 * scale, z);
+      const cask = new THREE.Mesh(new THREE.CylinderGeometry(0.45 * scale, 0.4 * scale, 1.18 * scale, 12), cellarWood);
+      cask.position.set(x, FLOOR_B1_Y + 0.59 * scale, z);
       cask.castShadow = true;
       cask.receiveShadow = true;
       this.scene.add(cask);
-      for (const yOff of [-0.27, 0.27]) {
-        const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.325 * scale, 0.025 * scale, 5, 12), cellarIron);
+      for (const yOff of [-0.36, 0.36]) {
+        const hoop = new THREE.Mesh(new THREE.TorusGeometry(0.435 * scale, 0.03 * scale, 5, 12), cellarIron);
         hoop.rotation.x = Math.PI / 2;
-        hoop.position.set(x, FLOOR_B1_Y + 0.44 * scale + yOff * scale, z);
+        hoop.position.set(x, FLOOR_B1_Y + 0.59 * scale + yOff * scale, z);
         this.scene.add(hoop);
       }
     };
-    addCask(8.0, 3.25, 1.0);
-    addCask(8.8, 3.55, 0.88);
-    addCask(9.45, 3.28, 0.92);
+    addCask(11.9, 4.85, 1.08);
+    addCask(13.0, 5.15, 0.95);
+    addCask(14.0, 4.75, 1.0);
 
-    // Slatted storage rack with aged parcels and jars.
-    for (const x of [4.46, 5.08]) {
-      addCellarBox([0.1, 2.0, 0.12], [x, FLOOR_B1_Y + 1.0, 4.3], cellarWood);
+    // Exposed timber ceiling joists spanning the enlarged cellar overhead (clear of stair opening)
+    for (const jz of [-6.2, -3.6, -1.0, 1.6, 4.2, 6.8, 9.4, 12.0, 14.6]) {
+      if (jz <= 2.4) {
+        addCellarBox([10.3, 0.22, 0.2], [10.4, -0.22, jz], cellarWood);
+      } else {
+        addCellarBox([12.9, 0.22, 0.2], [9.1, -0.22, jz], cellarWood);
+      }
     }
-    for (const y of [FLOOR_B1_Y + 0.38, FLOOR_B1_Y + 1.02, FLOOR_B1_Y + 1.68]) {
-      addCellarBox([0.72, 0.09, 0.7], [4.77, y, 4.3], cellarWood);
+    // Longitudinal main girder beam & two masonry/timber support columns (matching ob_cellar_pillar_n/s)
+    addCellarBox([0.32, 0.28, 25.8], [6.3, -0.28, 4.6], cellarWood);
+    for (const pz of [0.5, 11.1]) {
+      addCellarBox([0.52, 3.85, 0.52], [6.3, FLOOR_B1_Y + 1.925, pz], cellarBrick);
+      addCellarBox([0.62, 0.22, 0.62], [6.3, FLOOR_B1_Y + 0.11, pz], darkWoodMat);
+      addCellarBox([0.62, 0.2, 0.62], [6.3, -0.45, pz], darkWoodMat);
     }
-    for (const [x, y] of [[4.58, -2.85], [4.82, -2.19], [4.98, -1.55], [4.96, -2.85]] as [number, number][]) {
-      const parcel = addCellarBox([0.18, 0.38, 0.36], [x, y, 4.3], cellarCanvas);
+
+    // Recessed exterior stone window wells outside the two high east cellar windows (z = 3.2 & z = 11.8)
+    const wellBackdropMat = new THREE.MeshStandardMaterial({
+      color: 0x0e1828,
+      emissive: 0x09111f,
+      emissiveIntensity: 0.72,
+      roughness: 0.92,
+    });
+    for (const wz of [3.2, 11.8]) {
+      addCellarBox([0.9, 0.14, 2.55], [16.3, -1.12, wz], cellarBrick);
+      addCellarBox([0.9, 1.1, 0.14], [16.3, -0.62, wz - 1.24], cellarBrick);
+      addCellarBox([0.9, 1.1, 0.14], [16.3, -0.62, wz + 1.24], cellarBrick);
+      addCellarBox([0.12, 1.1, 2.55], [16.7, -0.62, wz], cellarBrick);
+      const skyWell = new THREE.Mesh(new THREE.PlaneGeometry(2.35, 0.78), wellBackdropMat);
+      skyWell.rotation.y = -Math.PI / 2;
+      skyWell.rotation.x = 0.28;
+      skyWell.position.set(16.6, -0.52, wz);
+      this.scene.add(skyWell);
+    }
+
+    // Slatted storage rack matching ob_cellar_shelves (x: 6.5..7.7, z: 5.4..7.0)
+    for (const x of [6.65, 7.55]) {
+      addCellarBox([0.12, 2.5, 0.14], [x, FLOOR_B1_Y + 1.25, 6.2], cellarWood);
+    }
+    for (const y of [FLOOR_B1_Y + 0.48, FLOOR_B1_Y + 1.25, FLOOR_B1_Y + 2.05]) {
+      addCellarBox([1.08, 0.1, 1.38], [7.1, y, 6.2], cellarWood);
+    }
+    for (const [x, y] of [[6.82, FLOOR_B1_Y + 0.72], [7.22, FLOOR_B1_Y + 1.5], [7.35, FLOOR_B1_Y + 2.28]] as [number, number][]) {
+      const parcel = addCellarBox([0.24, 0.44, 0.48], [x, y, 6.2], cellarCanvas);
       parcel.rotation.y = x * 0.3;
     }
 
-    // A broad carpenter's bench and a rusted coal boiler give the cellar a lived-in purpose.
-    addCellarBox([1.8, 0.14, 0.76], [8.45, FLOOR_B1_Y + 0.92, 10.65], cellarWood);
-    for (const x of [7.68, 9.22]) {
-      for (const z of [10.38, 10.92]) addCellarBox([0.1, 0.86, 0.1], [x, FLOOR_B1_Y + 0.43, z], cellarWood);
+    // Dusty wine & preserve bottle rack matching ob_cellar_winerack (x: 6.3..9.2, z: -8.0..-6.8)
+    for (const rx of [6.55, 7.75, 8.95]) {
+      addCellarBox([0.12, 2.55, 0.85], [rx, FLOOR_B1_Y + 1.275, -7.4], cellarWood);
     }
-    addCellarBox([0.62, 0.18, 0.32], [8.45, FLOOR_B1_Y + 1.12, 10.65], cellarIron);
-    const boiler = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.56, 1.72, 16), cellarIron);
-    boiler.position.set(9.72, FLOOR_B1_Y + 0.86, 6.55);
+    for (let row = 0; row < 4; row++) {
+      const sy = FLOOR_B1_Y + 0.45 + row * 0.56;
+      addCellarBox([2.6, 0.08, 0.82], [7.75, sy, -7.4], cellarWood);
+      for (let col = 0; col < 6; col++) {
+        if ((row + col) % 3 === 1) continue;
+        const bx = 6.8 + col * 0.36;
+        const bottle = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.075, 0.42, 8), cellarBottleGlass);
+        bottle.rotation.x = Math.PI / 2;
+        bottle.position.set(bx, sy + 0.12, -7.35);
+        this.scene.add(bottle);
+      }
+    }
+
+    // Stacked storage crates matching ob_cellar_crates_n (x: 11.4..15.2, z: -7.9..-5.4)
+    addCellarBox([1.28, 1.15, 1.18], [12.3, FLOOR_B1_Y + 0.575, -6.7], cellarWood);
+    addCellarBox([1.05, 0.98, 1.02], [14.1, FLOOR_B1_Y + 0.49, -6.6], cellarWood);
+    const topCrate = addCellarBox([0.88, 0.78, 0.88], [12.5, FLOOR_B1_Y + 1.54, -6.6], cellarWood);
+    topCrate.rotation.y = 0.18;
+    addCellarBox([1.34, 0.1, 1.22], [12.3, FLOOR_B1_Y + 1.1, -6.7], cellarIron);
+
+    // Broad carpenter's bench matching ob_cellar_bench (x: 11.1..13.9, z: 15.3..16.9)
+    addCellarBox([2.65, 0.16, 1.18], [12.5, FLOOR_B1_Y + 1.07, 16.1], cellarWood);
+    for (const x of [11.35, 13.65]) {
+      for (const z of [15.65, 16.55]) addCellarBox([0.14, 1.0, 0.14], [x, FLOOR_B1_Y + 0.5, z], cellarWood);
+    }
+    addCellarBox([0.78, 0.22, 0.42], [12.5, FLOOR_B1_Y + 1.28, 16.1], cellarIron);
+    addCellarBox([0.84, 0.62, 0.68], [12.4, FLOOR_B1_Y + 0.31, 16.1], cellarWood);
+
+    // Coal boiler matching ob_cellar_boiler (x: 13.6..15.2, z: 8.8..10.6)
+    const boiler = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.76, 2.1, 16), cellarIron);
+    boiler.position.set(14.4, FLOOR_B1_Y + 1.05, 9.7);
     boiler.castShadow = true;
     boiler.receiveShadow = true;
     this.scene.add(boiler);
-    const boilerCap = new THREE.Mesh(new THREE.CylinderGeometry(0.52, 0.52, 0.12, 16), cellarIron);
-    boilerCap.position.set(9.72, FLOOR_B1_Y + 1.74, 6.55);
+    const boilerCap = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.72, 0.16, 16), cellarIron);
+    boilerCap.position.set(14.4, FLOOR_B1_Y + 2.15, 9.7);
     this.scene.add(boilerCap);
-    const flue = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.16, 1.4, 10), cellarIron);
-    flue.position.set(9.72, FLOOR_B1_Y + 2.55, 6.55);
+    const flue = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 1.85, 10), cellarIron);
+    flue.position.set(14.4, FLOOR_B1_Y + 3.15, 9.7);
     this.scene.add(flue);
-    addCellarBox([0.42, 0.62, 0.08], [9.72, FLOOR_B1_Y + 0.75, 6.08], cellarIron);
+    addCellarBox([0.56, 0.78, 0.1], [14.4, FLOOR_B1_Y + 0.92, 9.02], cellarIron);
+    const boilerEmbers = new THREE.Mesh(
+      new THREE.BoxGeometry(0.38, 0.18, 0.06),
+      new THREE.MeshStandardMaterial({ color: 0xff5a18, emissive: 0xff3b00, emissiveIntensity: 1.6, roughness: 0.6 }),
+    );
+    boilerEmbers.position.set(14.4, FLOOR_B1_Y + 0.84, 8.96);
+    this.scene.add(boilerEmbers);
+    const overheadPipeA = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 8.6, 8), cellarIron);
+    overheadPipeA.rotation.x = Math.PI / 2;
+    overheadPipeA.position.set(14.4, -0.4, 5.4);
+    const overheadPipeB = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 8.0, 8), cellarIron);
+    overheadPipeB.rotation.z = Math.PI / 2;
+    overheadPipeB.position.set(10.4, -0.4, 9.7);
+    this.scene.add(overheadPipeA, overheadPipeB);
 
-    const cot = addCellarBox([1.65, 0.16, 0.72], [8.75, FLOOR_B1_Y + 0.56, 8.05], cellarWood);
-    const mattress = addCellarBox([1.5, 0.19, 0.68], [8.75, FLOOR_B1_Y + 0.73, 8.05], cellarCanvas);
+    // Cellar cot matching ob_cellar_cot (x: 11.6..14.2, z: 11.4..13.0)
+    const cot = addCellarBox([2.45, 0.22, 1.15], [12.9, FLOOR_B1_Y + 0.68, 12.2], cellarWood);
+    const mattress = addCellarBox([2.25, 0.24, 1.06], [12.9, FLOOR_B1_Y + 0.91, 12.2], cellarCanvas);
     cot.castShadow = mattress.castShadow = true;
-    const cellarRug = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 2.6), rugMat);
+    const cellarRug = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 3.8), rugMat);
     cellarRug.rotation.x = -Math.PI / 2;
-    cellarRug.position.set(7.0, FLOOR_B1_Y + 0.018, 9.15);
+    cellarRug.position.set(9.6, FLOOR_B1_Y + 0.018, 12.5);
     cellarRug.receiveShadow = true;
     this.scene.add(cellarRug);
+
+    // Subtle corner cobwebs (excluded from volumetric shadows).
+    const cobwebMat = new THREE.MeshBasicMaterial({
+      color: 0xb8bcc4,
+      transparent: true,
+      opacity: 0.18,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    for (const [wx, wy, wz, ry] of [
+      [15.4, -0.55, -8.1, -Math.PI * 0.25],
+      [15.4, -0.55, 17.3, Math.PI * 0.25],
+      [2.85, -0.55, 17.3, -Math.PI * 0.25],
+    ] as [number, number, number, number][]) {
+      const web = new THREE.Mesh(new THREE.PlaneGeometry(1.25, 1.1), cobwebMat);
+      web.position.set(wx, wy, wz);
+      web.rotation.y = ry;
+      web.userData.volumetricShadowExclude = true;
+      this.scene.add(web);
+    }
 
     // Glazed Window Cutouts for Exterior Walls (shared with the raycast portals).
     const glassMat = sw
@@ -1424,7 +1578,9 @@ export class HouseEngine {
     };
 
     const getWallUpperMaterial = (wallId: string): THREE.Material => {
-      if (wallId.startsWith('b_cellar_') || wallId.startsWith('g_stair_wall_')) return decayedWallMat;
+      if (wallId.startsWith('b_cellar_') || wallId.startsWith('g_stair_wall') || wallId.startsWith('g_cellar_back_')) {
+        return decayedWallMat;
+      }
       if (wallId === 'u_east_s' || wallId === 'u_east_n') {
         return decayedWallMat;
       }
@@ -1454,13 +1610,15 @@ export class HouseEngine {
       if (!cutouts || cutouts.length === 0) {
         if (w.material === 'railing') {
           addBox(w.minX, w.maxX, w.minY, w.maxY, w.minZ, w.maxZ, darkWoodMat, 1.4, 1.4);
-        } else if (w.id.startsWith('g_stair_wall_')) {
-          // Decayed stairwell stringers frame the hinged cellar entrance.
+        } else if (w.id === 'g_stair_wall' || w.id.startsWith('g_cellar_back_')) {
+          // Decayed stairwell stringers and rear cellar doorway piers.
           addBox(w.minX, w.maxX, 0, 0.14, w.minZ, w.maxZ, darkWoodMat, 1.4, 0.2);
           addBox(w.minX, w.maxX, 0.14, w.maxY, w.minZ, w.maxZ, decayedWallMat, 3.36, 3.36);
+        } else if (w.floor === -1) {
+          addBox(w.minX, w.maxX, w.minY, w.maxY, w.minZ, w.maxZ, decayedWallMat, 2.0, 2.2);
         } else if (w.floor === 'both') {
-          addWallpaperBand(w.minX, w.maxX, 0, 3.6, w.minZ, w.maxZ, upperMat);
-          addWallpaperBand(w.minX, w.maxX, 3.6, w.maxY, w.minZ, w.maxZ, upperMat);
+          addWallpaperBand(w.minX, w.maxX, 0, 4.1, w.minZ, w.maxZ, upperMat);
+          addWallpaperBand(w.minX, w.maxX, 4.1, w.maxY, w.minZ, w.maxZ, upperMat);
         } else {
           addWallpaperBand(w.minX, w.maxX, w.minY, w.maxY, w.minZ, w.maxZ, upperMat);
         }
@@ -1488,8 +1646,13 @@ export class HouseEngine {
       };
 
       const emitWallpaperSegment = (a0: number, a1: number, y0: number, y1: number) => {
-        if (spanAlongX) addWallpaperBand(a0, a1, y0, y1, tMin, tMax, upperMat);
-        else addWallpaperBand(tMin, tMax, y0, y1, a0, a1, upperMat);
+        if (w.floor === -1) {
+          emitWallBox(a0, a1, y0, y1, decayedWallMat, 2.0, 2.2);
+        } else if (spanAlongX) {
+          addWallpaperBand(a0, a1, y0, y1, tMin, tMax, upperMat);
+        } else {
+          addWallpaperBand(tMin, tMax, y0, y1, a0, a1, upperMat);
+        }
       };
 
       // Partition along the wall's primary axis cleanly into solid piers and window bays
@@ -1508,10 +1671,9 @@ export class HouseEngine {
           .sort((u, v) => u.y0 - v.y0);
 
         if (bayWins.length === 0) {
-          // Full solid wall pier with lower wainscoting + room-appropriate plaster or parlor wallpaper
           if (w.floor === 'both') {
-            emitWallpaperSegment(s0, s1, 0, 3.6);
-            emitWallpaperSegment(s0, s1, 3.6, 7.2);
+            emitWallpaperSegment(s0, s1, 0, 4.1);
+            emitWallpaperSegment(s0, s1, 4.1, CEILING_Y);
           } else {
             emitWallpaperSegment(s0, s1, w.minY, w.maxY);
           }
@@ -1522,10 +1684,12 @@ export class HouseEngine {
         let curY = w.minY;
         for (const win of bayWins) {
           if (win.y0 > curY + 0.02) {
-            if (curY < 3.55 && win.y0 > 3.65) {
-              emitWallBox(s0, s1, curY, 3.6, upperMat, 2.0, 2.2);
-              emitWallBox(s0, s1, 3.6, win.y0, wainscotMat, 2.2, 0);
-            } else if (curY >= 2.4 && curY < 3.55 && win.y0 <= 3.65) {
+            if (w.floor === -1) {
+              emitWallBox(s0, s1, curY, win.y0, decayedWallMat, 2.0, 2.2);
+            } else if (curY < 4.05 && win.y0 > 4.25) {
+              emitWallBox(s0, s1, curY, 4.1, upperMat, 2.0, 2.2);
+              emitWallBox(s0, s1, 4.1, win.y0, wainscotMat, 2.2, 0);
+            } else if (curY >= 2.8 && curY < 4.05 && win.y0 <= 4.25) {
               emitWallBox(s0, s1, curY, win.y0, upperMat, 2.0, 2.2);
             } else {
               emitWallBox(s0, s1, curY, win.y0, wainscotMat, 2.2, 0);
@@ -1573,11 +1737,12 @@ export class HouseEngine {
     // Door Headers / Lintels + Jamb Molding around every doorway
     for (let i = 0; i < HOUSE_DOORS.length; i++) {
       const d = HOUSE_DOORS[i];
-      const baseY = d.floor === 1 ? FLOOR_1_Y : FLOOR_0_Y;
-      const topCasingH = 0.12;
-      const lintelH = 3.6 - d.height - topCasingH;
-      const lw = d.axis === 'x' ? d.width : 0.3;
-      const lz = d.axis === 'z' ? d.width : 0.3;
+      const baseY = d.floor === 1 ? FLOOR_1_Y : d.floor === -1 ? FLOOR_B1_Y : FLOOR_0_Y;
+      const ceilingTop = d.floor === 1 ? CEILING_Y : d.floor === -1 ? -0.02 : 4.1;
+      const topCasingH = 0.14;
+      const lintelH = ceilingTop - (baseY + d.height + topCasingH);
+      const lw = d.axis === 'x' ? d.width : 0.34;
+      const lz = d.axis === 'z' ? d.width : 0.34;
       const lx = d.axis === 'x' ? d.hingeX + d.width * 0.5 * d.dir : d.hingeX;
       const lzz = d.axis === 'z' ? d.hingeZ + d.width * 0.5 * d.dir : d.hingeZ;
       const topCasing = new THREE.Mesh(new THREE.BoxGeometry(lw + 0.04, topCasingH, lz + 0.04), darkWoodMat);
@@ -1587,7 +1752,7 @@ export class HouseEngine {
         const lGeo = new THREE.BoxGeometry(lw, lintelH, lz);
         scaleBoxUVs(lGeo, lw, lintelH, lz, 2.0, 2.2);
         const lintelMat =
-          d.id === 'door_attic'
+          d.id === 'door_attic' || d.id === 'door_cellar'
             ? decayedWallMat
             : d.id === 'door_study' || d.id === 'door_master'
               ? crackedWallMat
@@ -1599,7 +1764,7 @@ export class HouseEngine {
       }
 
       // Doorframe side jambs
-      const jambGeo = new THREE.BoxGeometry(0.12, d.height, 0.34);
+      const jambGeo = new THREE.BoxGeometry(0.14, d.height, 0.38);
       const j1 = new THREE.Mesh(jambGeo, darkWoodMat);
       const j2 = new THREE.Mesh(jambGeo, darkWoodMat);
       if (d.axis === 'x') {
@@ -1615,18 +1780,18 @@ export class HouseEngine {
     }
 
     // Foyer Persian Runner Rug & Realistic 6-Arm Wrought-Iron Chandeliers
-    const foyerRug = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 6.2), rugMat);
+    const foyerRug = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 8.6), rugMat);
     foyerRug.rotation.x = -Math.PI / 2;
-    foyerRug.position.set(0, 0.024, 6.6);
+    foyerRug.position.set(-1.1, 0.024, 9.6);
     foyerRug.receiveShadow = true;
     this.scene.add(foyerRug);
 
     const foyerChandelier = buildChandelier(this.textures);
-    foyerChandelier.position.set(0, 3.38, 6.5);
+    foyerChandelier.position.set(0, 4.02, 9.2);
     this.scene.add(foyerChandelier);
 
     const upperChandelier = buildChandelier(this.textures);
-    upperChandelier.position.set(0.2, 7.06, 4.2);
+    upperChandelier.position.set(0.2, CEILING_Y - 0.08, 6.4);
     this.scene.add(upperChandelier);
 
     // Framed Painted Victorian Portraits on Foyer & Upper Hall Walls
@@ -1640,17 +1805,17 @@ export class HouseEngine {
       metalness: 0.85,
     });
     const portraitSpecs: [number, number, number, number, number][] = [
-      [-3.82, 1.85, 8.2, Math.PI / 2, 0],
-      [3.82, 1.85, 3.6, -Math.PI / 2, 1],
-      [0, 5.4, -7.85, 0, 2],
+      [-5.58, 2.25, 11.4, Math.PI / 2, 0],
+      [5.58, 2.25, 5.2, -Math.PI / 2, 1],
+      [0, FLOOR_1_Y + 2.2, -11.82, 0, 2],
     ];
     for (const [px, py, pz, ry, mapIdx] of portraitSpecs) {
       const pGroup = new THREE.Group();
       pGroup.position.set(px, py, pz);
       pGroup.rotation.y = ry;
-      const frame = new THREE.Mesh(new THREE.BoxGeometry(0.88, 1.15, 0.05), frameMat);
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.12, 1.44, 0.06), frameMat);
       const canvas = new THREE.Mesh(
-        new THREE.BoxGeometry(0.72, 0.98, 0.06),
+        new THREE.BoxGeometry(0.92, 1.24, 0.07),
         new THREE.MeshStandardMaterial({
           map: this.textures.portraitMaps[mapIdx % this.textures.portraitMaps.length],
           roughness: 0.68,
@@ -1662,9 +1827,9 @@ export class HouseEngine {
 
     // Framed Architectural Floorplan Plaque in Foyer
     const bpGroup = new THREE.Group();
-    bpGroup.position.set(-3.82, 1.75, 10.2);
+    bpGroup.position.set(-5.58, 2.1, 14.8);
     bpGroup.rotation.y = Math.PI / 2;
-    const bpFrame = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.88, 0.04), darkWoodMat);
+    const bpFrame = new THREE.Mesh(new THREE.BoxGeometry(1.42, 1.08, 0.05), darkWoodMat);
     const bpMat = new THREE.MeshStandardMaterial({
       map: this.textures.blueprintMap,
       normalMap: this.textures.blueprintNormal,
@@ -1676,20 +1841,17 @@ export class HouseEngine {
       heightMap: this.textures.blueprintHeight,
       parallaxDepth: 0.008,
     });
-    const bpSheet = new THREE.Mesh(
-      new THREE.BoxGeometry(1.04, 0.76, 0.05),
-      bpMat,
-    );
+    const bpSheet = new THREE.Mesh(new THREE.BoxGeometry(1.28, 0.94, 0.06), bpMat);
     bpGroup.add(bpFrame, bpSheet);
     this.scene.add(bpGroup);
 
     // Wrought-Iron & Brass Wall Sconces with Sculpted Beeswax Candles
     const sconcePositions: [number, number, number, number][] = [
-      [-3.84, 2.05, 2.2, Math.PI / 2],
-      [3.84, 2.05, 2.2, -Math.PI / 2],
-      [3.84, 2.05, 8.8, -Math.PI / 2],
-      [-10.82, 2.05, -0.4, Math.PI / 2],
-      [-3.84, FLOOR_1_Y + 2.0, -3.5, Math.PI / 2],
+      [-5.58, 2.4, 3.2, Math.PI / 2],
+      [5.58, 2.4, 3.2, -Math.PI / 2],
+      [5.58, 2.4, 13.0, -Math.PI / 2],
+      [-15.82, 2.4, -0.4, Math.PI / 2],
+      [-5.58, FLOOR_1_Y + 2.35, -4.5, Math.PI / 2],
     ];
     for (const [sx, sy, sz, sry] of sconcePositions) {
       const sconce = buildWallSconce(this.textures);
@@ -1700,35 +1862,35 @@ export class HouseEngine {
 
     // Luminous Twilight Sky Dome + Moon Disc visible through all exterior windows
     const skyDome = new THREE.Mesh(
-      new THREE.SphereGeometry(56, 28, 18),
+      new THREE.SphereGeometry(72, 28, 18),
       new THREE.MeshBasicMaterial({
         map: this.textures.skyDomeMap,
         side: THREE.BackSide,
         fog: false,
       }),
     );
-    skyDome.position.set(0, 4, 2);
+    skyDome.position.set(0, 5, 3);
     this.scene.add(skyDome);
 
     const moonDisc = new THREE.Mesh(
-      new THREE.CircleGeometry(2.6, 24),
+      new THREE.CircleGeometry(3.2, 24),
       new THREE.MeshBasicMaterial({ color: 0xf7f2e4, fog: false }),
     );
-    moonDisc.position.set(-24, 15, -26);
-    moonDisc.lookAt(0, 3, 2);
+    moonDisc.position.set(-32, 19, -34);
+    moonDisc.lookAt(0, 4, 3);
     this.scene.add(moonDisc);
 
-    // Outdoor Moonlit Forest & Cobblestone Path encircling the entire Manor
+    // Outdoor Moonlit Forest & Cobblestone Path encircling the enlarged Manor
     const porchGround = new THREE.Mesh(
-      new THREE.PlaneGeometry(110, 110),
+      new THREE.PlaneGeometry(140, 140),
       new THREE.MeshStandardMaterial({ color: 0x151e18, roughness: 0.96 }),
     );
     porchGround.rotation.x = -Math.PI / 2;
-    porchGround.position.set(0, -0.05, 2);
+    porchGround.position.set(0, -0.05, 3);
     this.scene.add(porchGround);
 
     const stonePath = new THREE.Mesh(
-      new THREE.BoxGeometry(2.6, 0.08, 18),
+      new THREE.BoxGeometry(3.2, 0.08, 22),
       new THREE.MeshStandardMaterial({
         map: this.textures.cobblePathMap,
         bumpMap: this.textures.cobblePathBump,
@@ -1736,13 +1898,13 @@ export class HouseEngine {
         roughness: 0.86,
       }),
     );
-    stonePath.position.set(0, -0.01, 21);
+    stonePath.position.set(0, -0.01, 29.5);
     this.scene.add(stonePath);
 
     // 76 Instanced Pine Trees around N/S/E/W perimeter for dense twilight silhouettes outside windows
-    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.36, 5.2, 7);
+    const trunkGeo = new THREE.CylinderGeometry(0.28, 0.42, 6.4, 7);
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x221710, roughness: 0.94 });
-    const canopyGeo = new THREE.ConeGeometry(2.1, 6.2, 7);
+    const canopyGeo = new THREE.ConeGeometry(2.5, 7.6, 7);
     const canopyMat = new THREE.MeshStandardMaterial({ color: 0x101c15, roughness: 0.92 });
     const treeCount = 76;
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
@@ -1751,38 +1913,32 @@ export class HouseEngine {
     for (let i = 0; i < treeCount; i++) {
       const band = i % 4;
       const u = ((i * 37) % 100) / 100;
-      const depth = 2.8 + ((i * 19) % 12);
+      const depth = 3.2 + ((i * 19) % 14);
       let tx = 0;
       let tz = 0;
       if (i < 6) {
-        // Guaranteed framed pine grove outside the Foyer North Hall window
-        const northHeroX = [-3.6, -2.0, -0.7, 0.8, 2.2, -5.0][i];
-        tx = northHeroX;
-        tz = -12.0 - (i % 3) * 2.2;
+        tx = [-5.4, -3.2, -1.0, 1.4, 3.6, -7.8][i];
+        tz = -16.8 - (i % 3) * 2.6;
       } else if (band === 0) {
-        // North woods (visible through Parlor, Foyer Hall, Study & Upper windows)
-        tx = -22 + u * 44;
-        tz = -10.5 - depth;
+        tx = -28 + u * 56;
+        tz = -14.8 - depth;
       } else if (band === 1) {
-        // West woods
-        tx = -12.5 - depth;
-        tz = -14 + u * 34;
+        tx = -18.2 - depth;
+        tz = -18 + u * 42;
       } else if (band === 2) {
-        // East woods
-        tx = 12.5 + depth;
-        tz = -14 + u * 34;
+        tx = 18.2 + depth;
+        tz = -18 + u * 42;
       } else {
-        // South woods (flanking cobblestone escape path)
         const side = i % 8 === 3 ? -1 : 1;
-        tx = side * (3.8 + u * 19);
-        tz = 13.5 + depth;
+        tx = side * (4.6 + u * 24);
+        tz = 20.2 + depth;
       }
       const sc = 0.85 + ((i * 23) % 45) / 100;
-      dummy.position.set(tx, 2.5 * sc, tz);
+      dummy.position.set(tx, 3.1 * sc, tz);
       dummy.scale.setScalar(sc);
       dummy.updateMatrix();
       trunks.setMatrixAt(i, dummy.matrix);
-      dummy.position.set(tx, 5.5 * sc, tz);
+      dummy.position.set(tx, 6.8 * sc, tz);
       dummy.updateMatrix();
       canopies.setMatrixAt(i, dummy.matrix);
     }
@@ -1790,7 +1946,7 @@ export class HouseEngine {
     canopies.computeBoundingSphere();
     this.scene.add(trunks, canopies);
 
-    // Living Parlor Masonry Fireplace (x=-10.6, z=-3.0) with World-Scaled Brick Chimney
+    // Living Parlor Masonry Fireplace matching ob_fireplace (minX=-16.0..-14.4, minZ=-6.2..-2.6)
     const brickMat = new THREE.MeshStandardMaterial({
       map: this.textures.brickHearthMap,
       normalMap: this.textures.brickHearthNormal,
@@ -1803,22 +1959,22 @@ export class HouseEngine {
       parallaxDepth: 0.036,
     });
     const fpGroup = new THREE.Group();
-    fpGroup.position.set(-10.6, 0, -3.0);
-    const fpBackGeo = new THREE.BoxGeometry(0.65, 3.45, 2.2);
-    scaleBoxUVs(fpBackGeo, 0.65, 3.45, 2.2, 1.35, 1.35);
+    fpGroup.position.set(-15.5, 0, -4.4);
+    const fpBackGeo = new THREE.BoxGeometry(0.95, 4.05, 3.4);
+    scaleBoxUVs(fpBackGeo, 0.95, 4.05, 3.4, 1.45, 1.45);
     const fpBack = new THREE.Mesh(fpBackGeo, brickMat);
-    fpBack.position.y = 1.725;
+    fpBack.position.y = 2.025;
     fpBack.castShadow = true;
     fpBack.receiveShadow = true;
-    const fpHearthGeo = new THREE.BoxGeometry(1.1, 0.08, 2.5);
-    scaleBoxUVs(fpHearthGeo, 1.1, 0.08, 2.5, 1.2, 1.2);
+    const fpHearthGeo = new THREE.BoxGeometry(1.55, 0.12, 3.6);
+    scaleBoxUVs(fpHearthGeo, 1.55, 0.12, 3.6, 1.2, 1.2);
     const fpHearth = new THREE.Mesh(fpHearthGeo, brickMat);
-    fpHearth.position.set(0.22, 0.04, 0);
+    fpHearth.position.set(0.32, 0.06, 0);
     fpHearth.receiveShadow = true;
-    const fpMantle = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.16, 2.45), darkWoodMat);
-    fpMantle.position.y = 1.65;
+    const fpMantle = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.2, 3.7), darkWoodMat);
+    fpMantle.position.y = 2.05;
     const embers = new THREE.Mesh(
-      new THREE.DodecahedronGeometry(0.32, 0),
+      new THREE.DodecahedronGeometry(0.45, 0),
       new THREE.MeshStandardMaterial({
         color: 0xff6222,
         emissive: 0xff4500,
@@ -1826,82 +1982,120 @@ export class HouseEngine {
         roughness: 0.6,
       }),
     );
-    embers.scale.set(0.7, 0.45, 1.4);
-    embers.position.set(0.32, 0.22, 0);
+    embers.scale.set(0.75, 0.5, 1.5);
+    embers.position.set(0.48, 0.28, 0);
     fpGroup.add(fpBack, fpHearth, fpMantle, embers);
     this.scene.add(fpGroup);
 
-    // Grandfather Clock & Velvet Armchair & Bookshelves
+    // Grandfather Clock, Velvet Armchair, Settee & Bookshelves matching HOUSE_OBSTACLES
     const clock = buildGrandfatherClock(this.textures);
-    clock.group.position.set(-5.0, 0, -7.4);
+    clock.group.position.set(-8.05, 0, -11.35);
     this.clockPendulum = clock.pendulum;
     this.scene.add(clock.group);
 
     const armchair = buildArmchair(this.textures);
-    armchair.position.set(-8.8, 0, -2.8);
+    armchair.position.set(-12.75, 0, -4.35);
     armchair.rotation.y = -Math.PI * 0.62;
     this.scene.add(armchair);
 
+    // Parlor Settee matching ob_parlor_settee (-15.4..-13.9, -0.9..1.5)
+    const setteeGroup = new THREE.Group();
+    setteeGroup.position.set(-14.65, 0, 0.3);
+    const setteeSeat = new THREE.Mesh(
+      new THREE.BoxGeometry(1.25, 0.34, 2.2),
+      new THREE.MeshStandardMaterial({
+        map: this.textures.velvetDamaskMap,
+        roughness: 0.92,
+        color: 0x8b4642,
+      }),
+    );
+    setteeSeat.position.y = 0.42;
+    const setteeBack = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.72, 2.25), darkWoodMat);
+    setteeBack.position.set(-0.52, 0.78, 0);
+    setteeGroup.add(setteeSeat, setteeBack);
+    this.scene.add(setteeGroup);
+
+    // Foyer Waiting Bench matching ob_foyer_bench (-5.35..-4.25, 12.1..14.9)
+    const foyerBench = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.58, 2.65), darkWoodMat);
+    foyerBench.position.set(-4.8, 0.32, 13.5);
+    foyerBench.castShadow = true;
+    foyerBench.receiveShadow = true;
+    this.scene.add(foyerBench);
+
     const parlorBookshelf = buildBookshelf(this.textures);
-    parlorBookshelf.position.set(-4.42, 0, -6.1);
+    parlorBookshelf.position.set(-6.35, 0, -9.3);
     parlorBookshelf.rotation.y = -Math.PI / 2;
     this.scene.add(parlorBookshelf);
 
     const studyBookshelf = buildBookshelf(this.textures);
-    studyBookshelf.position.set(10.52, 0, -1.5);
+    studyBookshelf.position.set(15.35, 0, -3.1);
     studyBookshelf.rotation.y = -Math.PI / 2;
     this.scene.add(studyBookshelf);
 
+    // Study Work Table matching ob_study_table (6.7..8.9, -5.2..-3.2)
+    const studyTable = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.12, 1.85), darkWoodMat);
+    studyTable.position.set(7.8, 0.88, -4.2);
+    studyTable.castShadow = true;
+    this.scene.add(studyTable);
+    for (const lx of [6.9, 8.7]) {
+      for (const lz of [-5.0, -3.4]) {
+        const leg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.84, 0.12), darkWoodMat);
+        leg.position.set(lx, 0.42, lz);
+        this.scene.add(leg);
+      }
+    }
+
     const kitchenStove = buildKitchenStove(this.textures);
-    kitchenStove.position.set(10.42, 0, 10.4);
+    kitchenStove.position.set(15.05, 0, 16.1);
     kitchenStove.rotation.y = -Math.PI / 2;
     this.scene.add(kitchenStove);
 
-    // Dining Table (Ground Floor East)
+    // Enlarged Dining Table matching ob_dining_table (11.4..13.8, 10.8..15.0)
     const tableGroup = new THREE.Group();
-    tableGroup.position.set(8.8, 0, 8.8);
-    const tableTop = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.1, 2.6), darkWoodMat);
-    tableTop.position.y = 0.8;
+    tableGroup.position.set(12.6, 0, 12.9);
+    const tableTop = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.12, 4.05), darkWoodMat);
+    tableTop.position.y = 0.9;
     tableTop.castShadow = true;
     tableGroup.add(tableTop);
-    const legGeo = new THREE.BoxGeometry(0.1, 0.78, 0.1);
-    for (const lx of [-0.72, 0.72]) {
-      for (const lz of [-1.12, 1.12]) {
+    const legGeo = new THREE.BoxGeometry(0.12, 0.88, 0.12);
+    for (const lx of [-0.95, 0.95]) {
+      for (const lz of [-1.75, 1.75]) {
         const leg = new THREE.Mesh(legGeo, darkWoodMat);
-        leg.position.set(lx, 0.39, lz);
+        leg.position.set(lx, 0.44, lz);
         tableGroup.add(leg);
       }
     }
     this.scene.add(tableGroup);
 
-    // 4-legged Console Tables in Foyer & Master Bedroom
-    const addConsoleTable = (tx: number, ty: number, tz: number) => {
+    // 4-legged Console Tables matching ob_foyer_console, ob_master_console & ob_attic_display
+    const addConsoleTable = (tx: number, ty: number, tz: number, w = 1.95, d = 0.88) => {
       const tg = new THREE.Group();
       tg.position.set(tx, ty, tz);
-      const top = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.08, 0.68), darkWoodMat);
-      top.position.y = 0.78;
-      const apron = new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.14, 0.54), darkWoodMat);
-      apron.position.y = 0.68;
+      const top = new THREE.Mesh(new THREE.BoxGeometry(w, 0.1, d), darkWoodMat);
+      top.position.y = 0.95;
+      const apron = new THREE.Mesh(new THREE.BoxGeometry(w * 0.88, 0.16, d * 0.82), darkWoodMat);
+      apron.position.y = 0.84;
       tg.add(top, apron);
-      const tLegGeo = new THREE.BoxGeometry(0.08, 0.74, 0.08);
-      for (const lx of [-0.6, 0.6]) {
-        for (const lz of [-0.24, 0.24]) {
+      const tLegGeo = new THREE.BoxGeometry(0.1, 0.9, 0.1);
+      for (const lx of [-w * 0.42, w * 0.42]) {
+        for (const lz of [-d * 0.36, d * 0.36]) {
           const leg = new THREE.Mesh(tLegGeo, darkWoodMat);
-          leg.position.set(lx, 0.37, lz);
+          leg.position.set(lx, 0.45, lz);
           tg.add(leg);
         }
       }
       this.scene.add(tg);
     };
-    addConsoleTable(2.5, 0, 10.6);
-    addConsoleTable(-6.0, FLOOR_1_Y, -6.5);
+    addConsoleTable(3.4, 0, 16.75, 1.95, 0.88);
+    addConsoleTable(-9.1, FLOOR_1_Y, -9.9, 1.95, 0.88);
+    addConsoleTable(14.0, FLOOR_1_Y, 6.0, 2.0, 2.75);
 
     // Beeswax Candle Clusters on Tables & Parlor Mantle
     const candleClusterSpots: [number, number, number][] = [
-      [2.32, 0.82, 10.6],
-      [8.8, 0.85, 8.8],
-      [-10.42, 1.73, -3.0],
-      [-6.0, FLOOR_1_Y + 0.82, -6.5],
+      [3.15, 1.0, 16.75],
+      [12.6, 0.96, 13.9],
+      [-15.1, 2.15, -4.4],
+      [-9.1, FLOOR_1_Y + 1.0, -9.9],
     ];
     for (let i = 0; i < candleClusterSpots.length; i++) {
       const [cx, cy, cz] = candleClusterSpots[i];
@@ -1952,6 +2146,16 @@ export class HouseEngine {
         this.interactables.push(m);
         this.interactLookup.set(m, { kind: 'container', cont: runtime });
       }
+    }
+
+    // Cellar Electrical Breaker Box Panel
+    this.breakerBoxRig = buildBreakerBoxRig(this.textures);
+    this.breakerBoxRig.root.position.set(BREAKER_BOX_POS.x, BREAKER_BOX_POS.y, BREAKER_BOX_POS.z);
+    this.breakerBoxRig.root.rotation.y = BREAKER_BOX_POS.rotY;
+    this.scene.add(this.breakerBoxRig.root);
+    for (const m of this.breakerBoxRig.interactMeshes) {
+      this.interactables.push(m);
+      this.interactLookup.set(m, { kind: 'breaker_box' });
     }
 
     // Hiding Spots (Beds & Wardrobes)
@@ -2049,7 +2253,7 @@ export class HouseEngine {
             cos(uShaderTime * (0.24 + aSeed.y * 0.25) + aSeed.z * 6.2831) * 0.34
           );
           vec3 wp = mod(position + drift - uDustCenter + boxSize * 0.5, boxSize) - boxSize * 0.5 + uDustCenter;
-          float ceilingGate = smoothstep(0.08, 0.35, wp.y) * (1.0 - smoothstep(6.7, 7.05, wp.y));
+          float ceilingGate = smoothstep(-4.1, -3.7, wp.y) * (1.0 - smoothstep(8.05, 8.4, wp.y));
 
           // Flashlight volumetric ray illumination + Mie forward scatter
           vec3 fromFlash = wp - uFlashPos;
@@ -2063,10 +2267,10 @@ export class HouseEngine {
           float flashLit = inBeam * occl * atten * uFlashActive * twinkle;
 
           // Subtle illumination near Foyer Chandelier & Parlor Fireplace
-          float dChand = length(wp - vec3(0.0, 2.85, 6.5));
-          float chandLit = (1.0 / (1.0 + dChand * dChand * 0.42)) * 0.45;
-          float dFire = length(wp - vec3(-10.1, 0.85, -3.0));
-          float fireLit = (1.0 / (1.0 + dFire * dFire * 0.36)) * 0.42;
+          float dChand = length(wp - vec3(0.0, 3.35, 9.2));
+          float chandLit = (1.0 / (1.0 + dChand * dChand * 0.32)) * 0.45;
+          float dFire = length(wp - vec3(-14.8, 0.9, -4.4));
+          float fireLit = (1.0 / (1.0 + dFire * dFire * 0.28)) * 0.42;
 
           float pracLit = clamp(chandLit + fireLit, 0.0, 0.75);
           vAlpha = clamp((0.025 + flashLit * 1.15 + pracLit * 0.34) * ceilingGate, 0.0, 0.92);
@@ -2158,12 +2362,27 @@ export class HouseEngine {
     }
     this.pickups.clear();
 
+    for (const bp of this.batteryPickups.values()) {
+      bp.mesh.traverse((child) => {
+        const idx = this.interactables.indexOf(child);
+        if (idx !== -1) this.interactables.splice(idx, 1);
+        this.interactLookup.delete(child);
+      });
+      bp.mesh.parent?.remove(bp.mesh);
+    }
+    this.batteryPickups.clear();
+
     for (const d of this.thrownDecoys) {
       this.scene.remove(d.mesh);
     }
     this.thrownDecoys = [];
 
     for (const m of this.bearTrapMeshes.values()) {
+      m.traverse((child) => {
+        const idx = this.interactables.indexOf(child);
+        if (idx !== -1) this.interactables.splice(idx, 1);
+        this.interactLookup.delete(child);
+      });
       this.scene.remove(m);
     }
     this.bearTrapMeshes.clear();
@@ -2177,9 +2396,22 @@ export class HouseEngine {
     this.elapsed = 0;
     this.timesSpotted = 0;
     this.outcome = 'none';
+    this.battery = 100;
+    this.powerRestored = false;
     this.inventory = [null, null, null, null];
     this.activeSlot = 0;
     this.refreshViewmodel();
+
+    if (this.breakerBoxRig) {
+      this.breakerBoxRig.leverPivot.rotation.x = 0.85;
+      this.breakerBoxRig.fuseSlotMesh.visible = false;
+      this.breakerBoxRig.statusLedMat.color.setHex(0xff3b30);
+      this.breakerBoxRig.statusLedMat.emissive.setHex(0xff2a1f);
+    }
+    if (this.cellarBulbMat) {
+      this.cellarBulbMat.emissiveIntensity = 0.28;
+    }
+    this.raycastLighting.setPowerRestored(false);
 
     this.escapeLocks = {
       planksRemoved: false,
@@ -2212,9 +2444,9 @@ export class HouseEngine {
       cr.itemInside = cr.built.def.initialItem;
       cr.pickupUid = null;
       cr.built.openPivot.position.set(
-        cr.built.def.kind === 'safe' ? -0.36 : 0,
-        cr.built.def.kind === 'safe' ? 0.525 : cr.built.def.kind === 'crate' ? 0.52 : 0,
-        cr.built.def.kind === 'safe' ? 0.38 : cr.built.def.kind === 'crate' ? -0.32 : 0,
+        cr.built.def.kind === 'safe' ? -0.46 : 0,
+        cr.built.def.kind === 'safe' ? 0.66 : cr.built.def.kind === 'crate' ? 0.68 : 0,
+        cr.built.def.kind === 'safe' ? 0.49 : cr.built.def.kind === 'crate' ? -0.41 : 0,
       );
       cr.built.openPivot.rotation.set(0, 0, 0);
       cr.built.openPivot.visible = true;
@@ -2223,6 +2455,22 @@ export class HouseEngine {
     // Spawn loose table decoys
     for (const lp of INITIAL_LOOSE_PICKUPS) {
       this.spawnWorldPickup(lp.uid, lp.itemId, this.scene, lp.x, lp.y, lp.z);
+    }
+
+    // Spawn spare battery cells
+    for (const bp of INITIAL_BATTERY_PICKUPS) {
+      const mesh = buildBatteryCellMesh(this.textures);
+      this.applyRaycastLightingToObject(mesh);
+      mesh.position.set(bp.x, bp.y, bp.z);
+      this.scene.add(mesh);
+      const inst: ActiveBatteryInstance = { def: bp, mesh };
+      this.batteryPickups.set(bp.id, inst);
+      mesh.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          this.interactables.push(child);
+          this.interactLookup.set(child, { kind: 'battery', battery: inst });
+        }
+      });
     }
 
     this.resetActorsForDay();
@@ -2235,6 +2483,7 @@ export class HouseEngine {
     this.yaw = PLAYER_SPAWN.yaw;
     this.pitch = 0;
     this.stamina = 100;
+    this.battery = Math.max(45, this.battery);
     this.crouching = false;
     this.hidingSpot = null;
     this.hidingCameraLocalX = 0;
@@ -2253,7 +2502,7 @@ export class HouseEngine {
     this.audio.unlock();
     this.resetWorldForNewRun();
     this.setPhase('playing');
-    this.showDayBanner(`DAY 1 OF ${this.maxDays} — FIND TOOLS & UNLOCK THE FRONT DOOR`);
+    this.showDayBanner(`DAY 1 OF ${this.maxDays} — RESTORE BREAKER & UNSEAL THE FRONT DOOR`);
     this.emitHud();
   }
 
@@ -2562,7 +2811,21 @@ export class HouseEngine {
         this.emitHud();
       }
     } else if (code === 'KeyE') {
-      this.handleInteract();
+      if (this.trappedTimer > 0) {
+        this.trappedTimer = Math.max(0, this.trappedTimer - 0.45);
+        this.audio.playTrapDisarm();
+        if (this.trappedTimer <= 0) this.showToast('Pried free from Bear Trap!');
+        this.emitHud();
+      } else {
+        this.handleInteract();
+      }
+    } else if (code === 'Space') {
+      if (this.trappedTimer > 0) {
+        this.trappedTimer = Math.max(0, this.trappedTimer - 0.45);
+        this.audio.playTrapDisarm();
+        if (this.trappedTimer <= 0) this.showToast('Pried free from Bear Trap!');
+        this.emitHud();
+      }
     } else if (code === 'KeyQ') {
       this.throwHeldItem();
     } else if (code === 'KeyG') {
@@ -2679,6 +2942,74 @@ export class HouseEngine {
     const target = this.currentPromptTarget;
     if (!target) return;
 
+    if (target.kind === 'battery') {
+      const b = target.battery;
+      b.mesh.traverse((child) => {
+        const idx = this.interactables.indexOf(child);
+        if (idx !== -1) this.interactables.splice(idx, 1);
+        this.interactLookup.delete(child);
+      });
+      b.mesh.parent?.remove(b.mesh);
+      this.batteryPickups.delete(b.def.id);
+      this.battery = Math.min(100, this.battery + 55);
+      this.audio.playBatteryPickup();
+      this.showToast(`Flashlight Battery recharged (${Math.round(this.battery)}%)`);
+      this.emitHud();
+      return;
+    }
+
+    if (target.kind === 'breaker_box') {
+      if (this.powerRestored) {
+        this.showToast('Manor power is already restored.');
+        return;
+      }
+      if (this.hasItemInInventory('breaker_fuse') === -1) {
+        this.audio.playUnlock('locked');
+        this.showToast('Needs Breaker Fuse (check Master Bedroom upstairs)');
+        return;
+      }
+      this.consumeItem('breaker_fuse');
+      this.powerRestored = true;
+      this.breakerBoxRig.fuseSlotMesh.visible = true;
+      this.breakerBoxRig.leverPivot.rotation.x = -0.65;
+      this.breakerBoxRig.statusLedMat.color.setHex(0x38e078);
+      this.breakerBoxRig.statusLedMat.emissive.setHex(0x28c860);
+      this.cellarBulbMat.emissiveIntensity = 1.95;
+      this.raycastLighting.setPowerRestored(true);
+      this.audio.playPowerRestore();
+      this.spawnParticleBurst(BREAKER_BOX_POS.x + 0.25, BREAKER_BOX_POS.y, BREAKER_BOX_POS.z, 18);
+      this.emitNoise(
+        BREAKER_BOX_POS.x,
+        BREAKER_BOX_POS.y,
+        BREAKER_BOX_POS.z,
+        19,
+        'Breaker surged on!',
+      );
+      this.showToast('Manor Power Restored! Front Door mag-seal disengaged.');
+      this.emitHud();
+      return;
+    }
+
+    if (target.kind === 'trap') {
+      const trap = this.bearTraps.find((t) => t.id === target.trapId);
+      if (trap && trap.armed) {
+        trap.armed = false;
+        const mesh = this.bearTrapMeshes.get(trap.id);
+        if (mesh) {
+          mesh.scale.set(0.65, 1.35, 0.65);
+          mesh.traverse((child) => {
+            const idx = this.interactables.indexOf(child);
+            if (idx !== -1) this.interactables.splice(idx, 1);
+            this.interactLookup.delete(child);
+          });
+        }
+        this.audio.playTrapDisarm();
+        this.showToast('Disarmed Bear Trap!');
+        this.emitHud();
+      }
+      return;
+    }
+
     if (target.kind === 'pickup') {
       const p = target.pickup;
       if (!this.addItemToInventory(p.itemId)) {
@@ -2706,7 +3037,12 @@ export class HouseEngine {
     if (target.kind === 'hiding') {
       this.hidingSpot = target.spot;
       this.px = target.spot.def.hideX;
-      this.py = target.spot.def.floor === 1 ? FLOOR_1_Y : 0;
+      this.py =
+        target.spot.def.floor === 1
+          ? FLOOR_1_Y
+          : target.spot.def.floor === -1
+            ? FLOOR_B1_Y
+            : 0;
       this.pz = target.spot.def.hideZ;
       this.hidingCameraLocalX = 0;
       this.hidingCameraLocalZ = 0;
@@ -2761,7 +3097,7 @@ export class HouseEngine {
       const dr = target.door;
       const def = dr.collision.def;
 
-      // Special Front Escape Door with 4 locks
+      // Special Front Escape Door with 4 locks + Cellar Power
       if (def.id === 'door_escape') {
         const nextLock = this.tryUnlockEscapeDoor();
         if (nextLock === 'unlocked_all') {
@@ -2782,8 +3118,9 @@ export class HouseEngine {
         dr.collision.locked = false;
         if (dr.built.lockBadgeMesh) dr.built.lockBadgeMesh.visible = false;
         this.audio.playUnlock(req === 'wire_cutters' ? 'wire' : 'padlock');
-        this.spawnParticleBurst(def.hingeX, (def.floor === 1 ? FLOOR_1_Y : 0) + 1.2, def.hingeZ, 14);
-        this.emitNoise(def.hingeX, def.floor === 1 ? FLOOR_1_Y : 0, def.hingeZ, 14, `Unlocked ${def.name}`);
+        const doorBaseY = def.floor === 1 ? FLOOR_1_Y : def.floor === -1 ? FLOOR_B1_Y : 0;
+        this.spawnParticleBurst(def.hingeX, doorBaseY + 1.2, def.hingeZ, 14);
+        this.emitNoise(def.hingeX, doorBaseY, def.hingeZ, 14, `Unlocked ${def.name}`);
         dr.targetOpen = 1;
         this.showToast(`Unlocked ${def.name}! New area accessible.`);
         this.emitHud();
@@ -2791,8 +3128,9 @@ export class HouseEngine {
       }
 
       dr.targetOpen = dr.targetOpen > 0.5 ? 0 : 1;
+      const doorBaseY = def.floor === 1 ? FLOOR_1_Y : def.floor === -1 ? FLOOR_B1_Y : 0;
       this.audio.playDoorCreak(dr.targetOpen > 0.5);
-      this.emitNoise(def.hingeX, def.floor === 1 ? FLOOR_1_Y : 0, def.hingeZ, 7, `${def.name}`);
+      this.emitNoise(def.hingeX, doorBaseY, def.hingeZ, 7, `${def.name}`);
       this.emitHud();
     }
   }
@@ -2807,8 +3145,8 @@ export class HouseEngine {
       this.hitstopTimer = 0.05;
       this.trauma = Math.min(1, this.trauma + 0.45);
       this.audio.playUnlock('crowbar');
-      this.spawnParticleBurst(0, 1.3, 11.7, 20);
-      this.emitNoise(0, 0, 11.8, 17, 'Pried barricade planks');
+      this.spawnParticleBurst(0, 1.45, 17.8, 20);
+      this.emitNoise(0, 0, 17.8, 17, 'Pried barricade planks');
       this.showToast('Pried Wooden Planks off Front Door!');
       this.emitHud();
       return 'step_unlocked';
@@ -2818,8 +3156,8 @@ export class HouseEngine {
       if (visuals) visuals.wireGroup.visible = false;
       this.hitstopTimer = 0.04;
       this.audio.playUnlock('wire');
-      this.spawnParticleBurst(0.4, 1.7, 11.7, 16);
-      this.emitNoise(0, 0, 11.8, 14, 'Cut alarm wire');
+      this.spawnParticleBurst(0.45, 1.9, 17.8, 16);
+      this.emitNoise(0, 0, 17.8, 14, 'Cut alarm wire');
       this.showToast('Cut Electric Alarm Wire!');
       this.emitHud();
       return 'step_unlocked';
@@ -2829,7 +3167,7 @@ export class HouseEngine {
       this.consumeItem('padlock_key');
       if (visuals) visuals.padlockGroup.visible = false;
       this.audio.playUnlock('padlock');
-      this.spawnParticleBurst(0.55, 1.15, 11.7, 10);
+      this.spawnParticleBurst(0.65, 1.35, 17.8, 10);
       this.showToast('Unlocked Heavy Padlock!');
       this.emitHud();
       return 'step_unlocked';
@@ -2839,7 +3177,7 @@ export class HouseEngine {
       this.consumeItem('master_key');
       if (visuals) visuals.deadboltGroup.visible = false;
       this.audio.playUnlock('safe');
-      this.spawnParticleBurst(0.55, 0.72, 11.7, 14);
+      this.spawnParticleBurst(0.65, 0.85, 17.8, 14);
       this.showToast('Unlocked Master Deadbolt!');
       this.emitHud();
       return 'step_unlocked';
@@ -2851,6 +3189,11 @@ export class HouseEngine {
       locks.padlockOpened &&
       locks.deadboltOpened
     ) {
+      if (!this.powerRestored) {
+        this.audio.playUnlock('locked');
+        this.showToast('Mag-Seal active! Restore Cellar Breaker Power first.');
+        return 'missing';
+      }
       return 'unlocked_all';
     }
 
@@ -2860,6 +3203,7 @@ export class HouseEngine {
     if (!locks.wireCut) missing.push('Wire Cutters');
     if (!locks.padlockOpened) missing.push('Padlock Key');
     if (!locks.deadboltOpened) missing.push('Master Key');
+    if (!this.powerRestored) missing.push('Cellar Power');
     this.showToast(`Front Door needs: ${missing.join(', ')}`);
     return 'missing';
   }
@@ -2917,7 +3261,7 @@ export class HouseEngine {
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     gl.flush();
-    const waitMs = this.keysHeld.size > 0 ? 140 : 300;
+    const waitMs = this.keysHeld.size > 0 ? 90 : 180;
     let polls = 0;
     const poll = () => {
       if (this.disposed) return;
@@ -2927,14 +3271,14 @@ export class HouseEngine {
       }
       polls += 1;
       const status = gl.getSyncParameter(sync, gl.SYNC_STATUS);
-      if (status === gl.UNSIGNALED && polls < 8) {
-        this.frameId = window.setTimeout(poll, 5);
+      if (status === gl.UNSIGNALED && polls < 400) {
+        this.frameId = window.setTimeout(poll, 10);
       } else {
         gl.deleteSync(sync);
         this.frameId = window.setTimeout(cb, waitMs);
       }
     };
-    this.frameId = window.setTimeout(poll, 5);
+    this.frameId = window.setTimeout(poll, 10);
   }
 
   private tick(): void {
@@ -2965,6 +3309,14 @@ export class HouseEngine {
     this.updateFlashlightRay(dt);
     this.updateParticles(dt);
     this.updateAmbientProps(now / 1000);
+    this.raycastLighting.setPowerRestored(this.powerRestored);
+    this.grannyRig.lanternGroup.getWorldPosition(_vec3);
+    this.raycastLighting.updateGrannyLantern(
+      _vec3.x,
+      _vec3.y,
+      _vec3.z,
+      this.grannyAI.behavior === 'stunned',
+    );
     this.raycastLighting.updateDoors(this.doors.map((door) => door.collision));
     this.raycastLighting.updateFlicker(now / 1000);
     this.volumetricPass?.setTime(now / 1000);
@@ -3005,21 +3357,21 @@ export class HouseEngine {
 
   private updateTitleFlyover(dt: number): void {
     const t = performance.now() * 0.00024;
-    // Frame the Foyer Parquet, Chandelier, Skylight Coffer, Grand Staircase & North Window!
+    // Frame the enlarged Foyer Parquet, Chandelier, Skylight Coffer, Grand Staircase & North Window
     this.camera.position.set(
-      -2.1 + Math.sin(t) * 1.0,
-      1.92 + Math.sin(t * 1.4) * 0.16,
-      9.2 + Math.cos(t * 0.8) * 0.8,
+      -2.8 + Math.sin(t) * 1.3,
+      2.25 + Math.sin(t * 1.4) * 0.18,
+      12.8 + Math.cos(t * 0.8) * 1.0,
     );
-    _vec3.set(0.4, 2.25, -1.2);
+    _vec3.set(0.4, 2.45, -1.8);
     this.camera.lookAt(_vec3);
     this.flashlight.intensity = 2.4;
-    // Granny slowly stalks across the dimly lit Foyer corridor in the title background
-    this.grannyAI.x = -0.55 + Math.sin(t * 1.9) * 1.15;
+    // Granny actively patrols across the Foyer with her glowing oil lantern in the title scene
+    this.grannyAI.x = -1.2 + Math.sin(t * 1.9) * 2.1;
     this.grannyAI.y = FLOOR_0_Y;
-    this.grannyAI.z = 2.6;
+    this.grannyAI.z = 3.4;
     this.grannyAI.yaw = Math.cos(t * 1.9) > 0 ? Math.PI * 0.42 : -Math.PI * 0.42;
-    this.grannyAI.walkDistance += dt * 1.3;
+    this.grannyAI.walkDistance += dt * 1.5;
     this.syncGrannyTransform(dt);
   }
 
@@ -3104,7 +3456,7 @@ export class HouseEngine {
       this.stamina = Math.min(100, this.stamina + 15 * dt);
     }
 
-    const moveSpeed = this.crouching ? 2.0 : wantsSprint ? 4.85 : 3.2;
+    const moveSpeed = this.crouching ? 2.35 : wantsSprint ? 5.8 : 3.8;
 
     if (Math.abs(forward) > 0.01 || Math.abs(strafe) > 0.01) {
       const len = Math.hypot(forward, strafe);
@@ -3137,7 +3489,7 @@ export class HouseEngine {
       // Distance-synced footsteps & noise
       this.walkStepDist += moved;
       this.headBobPhase += moved * (this.crouching ? 2.5 : 3.2);
-      const stepStride = wantsSprint ? 1.15 : 1.45;
+      const stepStride = wantsSprint ? 1.25 : 1.55;
       if (this.walkStepDist >= stepStride) {
         this.walkStepDist = 0;
         this.audio.playFootstep(wantsSprint, this.crouching);
@@ -3146,7 +3498,7 @@ export class HouseEngine {
             this.px,
             this.py,
             this.pz,
-            wantsSprint ? 12.5 : 6.0,
+            wantsSprint ? 14.5 : 7.0,
             wantsSprint ? 'Running footsteps' : 'Footsteps',
           );
         }
@@ -3157,15 +3509,22 @@ export class HouseEngine {
     for (let i = 0; i < this.bearTraps.length; i++) {
       const t = this.bearTraps[i];
       if (!t.armed) continue;
-      if (Math.abs(t.y - this.py) < 0.8 && Math.hypot(t.x - this.px, t.z - this.pz) < 0.55) {
+      if (Math.abs(t.y - this.py) < 0.8 && Math.hypot(t.x - this.px, t.z - this.pz) < 0.58) {
         t.armed = false;
-        this.trappedTimer = 2.0;
+        this.trappedTimer = 2.4;
         this.trauma = 0.65;
         this.audio.playGrannyCue('hit');
-        this.emitNoise(t.x, t.y, t.z, 18, 'Bear trap snapped!');
-        this.showToast('Caught in Bear Trap! Hold still 2s to pry free...');
+        this.emitNoise(t.x, t.y, t.z, 20, 'Bear trap snapped!');
+        this.showToast('Caught in Bear Trap! Mash [E] or [Space] to pry free!');
         const mesh = this.bearTrapMeshes.get(t.id);
-        if (mesh) mesh.scale.set(0.7, 1.3, 0.7);
+        if (mesh) {
+          mesh.scale.set(0.7, 1.3, 0.7);
+          mesh.traverse((child) => {
+            const idx = this.interactables.indexOf(child);
+            if (idx !== -1) this.interactables.splice(idx, 1);
+            this.interactLookup.delete(child);
+          });
+        }
       }
     }
 
@@ -3208,7 +3567,16 @@ export class HouseEngine {
     this.camera.rotation.y = this.yaw + shakeX * 0.4;
     this.camera.rotation.x = this.pitch + shakeY * 0.4;
     this.camera.rotation.z = shakeX * 0.5;
-    this.flashlight.intensity = this.flashlightOn ? 10.5 : 0;
+    if (!this.flashlightOn) {
+      this.flashlight.intensity = 0;
+    } else if (this.battery <= 0.1) {
+      this.flashlight.intensity = 2.1;
+    } else if (this.battery < 18) {
+      const flicker = Math.sin(this.elapsed * 31) * Math.cos(this.elapsed * 19) > -0.45 ? 1 : 0.32;
+      this.flashlight.intensity = 11.5 * flicker;
+    } else {
+      this.flashlight.intensity = 11.5;
+    }
   }
 
   private updateDoorsAndContainers(dt: number): void {
@@ -3234,13 +3602,13 @@ export class HouseEngine {
       cr.openAmount = THREE.MathUtils.damp(cr.openAmount, target, 9, dt);
       const kind = cr.built.def.kind;
       if (kind === 'drawer' || kind === 'cabinet') {
-        cr.built.openPivot.position.z = cr.openAmount * 0.36;
+        cr.built.openPivot.position.z = cr.openAmount * 0.46;
       } else if (kind === 'safe') {
         cr.built.openPivot.rotation.y = -cr.openAmount * 1.75;
       } else if (kind === 'crate') {
         cr.built.openPivot.rotation.x = -cr.openAmount * 1.45;
       } else if (kind === 'vent') {
-        cr.built.openPivot.position.y = -cr.openAmount * 0.4;
+        cr.built.openPivot.position.y = -cr.openAmount * 0.48;
         cr.built.openPivot.rotation.x = cr.openAmount * 0.85;
         if (cr.openAmount > 0.92) cr.built.openPivot.visible = false;
       }
@@ -3268,22 +3636,41 @@ export class HouseEngine {
       d.mesh.rotation.x += dt * 7;
       d.mesh.rotation.z += dt * 5;
 
+      // Direct hit check against Granny — stuns her for several seconds!
+      const hitGranny =
+        Math.hypot(d.x - this.grannyAI.x, d.z - this.grannyAI.z) < 1.35 &&
+        d.y >= this.grannyAI.y + 0.1 &&
+        d.y <= this.grannyAI.y + 2.25;
+
       const floorY = groundHeightAt(d.x, d.z, d.y);
       const hitWall =
-        swept.hit || d.x < -10.4 || d.x > 10.4 || d.z < -7.4 || d.z > 11.4;
+        swept.hit ||
+        d.x < HOUSE_BOUNDS.walkMinX ||
+        d.x > HOUSE_BOUNDS.walkMaxX ||
+        d.z < HOUSE_BOUNDS.walkMinZ ||
+        d.z > HOUSE_BOUNDS.walkMaxZ;
 
-      if (d.y <= floorY + 0.08 || hitWall) {
-        const landX = THREE.MathUtils.clamp(d.x, -10.2, 10.2);
-        const landZ = THREE.MathUtils.clamp(d.z, -7.2, 11.2);
+      if (hitGranny || d.y <= floorY + 0.08 || hitWall) {
+        const landX = THREE.MathUtils.clamp(d.x, HOUSE_BOUNDS.walkMinX + 0.2, HOUSE_BOUNDS.walkMaxX - 0.2);
+        const landZ = THREE.MathUtils.clamp(d.z, HOUSE_BOUNDS.walkMinZ + 0.2, HOUSE_BOUNDS.walkMaxZ - 0.2);
         const landY = groundHeightAt(landX, landZ, d.y) + 0.06;
 
-        this.audio.playDecoyCrash();
-        this.spawnParticleBurst(landX, landY + 0.15, landZ, 16);
-        this.emitNoise(landX, landY, landZ, 18, `Thrown ${ITEM_DEFS[d.itemId].name}`);
-        this.scene.remove(d.mesh);
+        if (hitGranny) {
+          const stunSec = d.itemId === 'glass_bottle' ? 5.0 : 3.5;
+          stunGranny(this.grannyAI, stunSec);
+          this.audio.playGrannyStunned();
+          this.hitstopTimer = 0.06;
+          this.trauma = Math.min(1, this.trauma + 0.52);
+          this.spawnParticleBurst(d.x, d.y, d.z, 22);
+          this.showToast(`Stunned the Keeper for ${stunSec.toFixed(1)}s!`);
+        } else {
+          this.audio.playDecoyCrash();
+          this.spawnParticleBurst(landX, landY + 0.15, landZ, 16);
+          this.emitNoise(landX, landY, landZ, 20, `Thrown ${ITEM_DEFS[d.itemId].name}`);
+        }
 
-        // Respawn as collectible on floor unless glass_bottle shattered? Keep reusable for endless stealth distraction!
-        const uid = `thrown_${d.itemId}_${Math.round(this.elapsed * 1000)}`;
+        this.scene.remove(d.mesh);
+        const uid = `thrown_${d.itemId}_${Math.round(this.elapsed * 1000)}_${i}`;
         this.spawnWorldPickup(uid, d.itemId, this.scene, landX, landY, landZ);
         this.thrownDecoys.splice(i, 1);
       }
@@ -3301,6 +3688,7 @@ export class HouseEngine {
       playerZ: this.pz,
       playerCrouching: this.crouching,
       playerHidden: Boolean(this.hidingSpot),
+      playerFlashlightOn: this.flashlightOn,
       doors: doorStates,
       latestNoise: this.latestNoise,
       traps: this.bearTraps,
@@ -3321,6 +3709,13 @@ export class HouseEngine {
       trapMesh.position.set(res.placedTrap.x, res.placedTrap.y + 0.01, res.placedTrap.z);
       this.scene.add(trapMesh);
       this.bearTrapMeshes.set(res.placedTrap.id, trapMesh);
+      const trapId = res.placedTrap.id;
+      trapMesh.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          this.interactables.push(child);
+          this.interactLookup.set(child, { kind: 'trap', trapId });
+        }
+      });
     }
 
     if (res.eventCue === 'spotted') {
@@ -3334,7 +3729,9 @@ export class HouseEngine {
 
     const dist = Math.hypot(this.grannyAI.x - this.px, this.grannyAI.z - this.pz) +
       Math.abs(this.grannyAI.y - this.py) * 1.5;
-    this.audio.updateHeartbeat(dist, this.elapsed);
+    if (this.grannyAI.behavior !== 'stunned') {
+      this.audio.updateHeartbeat(dist, this.elapsed);
+    }
 
     this.syncGrannyTransform(dt);
 
@@ -3348,11 +3745,28 @@ export class HouseEngine {
     this.grannyRig.root.position.set(ai.x, ai.y, ai.z);
     this.grannyRig.root.rotation.y = ai.yaw;
 
+    if (ai.behavior === 'stunned') {
+      this.grannyRig.bodyPivot.position.y = 0.36;
+      this.grannyRig.headGroup.rotation.x = 0.52;
+      this.grannyRig.headGroup.rotation.z = Math.sin(this.elapsed * 11) * 0.24;
+      this.grannyRig.legL.rotation.x = 0;
+      this.grannyRig.legR.rotation.x = 0;
+      this.grannyRig.armL.rotation.x = -0.35;
+      this.grannyRig.armR.rotation.x = -0.35;
+      this.grannyRig.eyeMat.emissive.setHex(0x4a5a68);
+      this.grannyRig.eyeMat.emissiveIntensity = 0.25;
+      this.grannyRig.lanternFlameMat.emissiveIntensity = 0.45;
+      return;
+    }
+
+    this.grannyRig.headGroup.rotation.x = 0;
+    this.grannyRig.headGroup.rotation.z = 0;
+
     // Gait-synced leg/arm swing
     const stride = Math.sin(ai.walkDistance * 3.8);
     this.grannyRig.legL.rotation.x = stride * 0.45;
     this.grannyRig.legR.rotation.x = -stride * 0.45;
-    this.grannyRig.armL.rotation.x = -stride * 0.35;
+    this.grannyRig.armL.rotation.x = -0.38 - stride * 0.16;
     this.grannyRig.bodyPivot.position.y = 0.5 + Math.abs(stride) * 0.04;
 
     // Bat arm windup & attack animation
@@ -3374,11 +3788,13 @@ export class HouseEngine {
       this.grannyRig.armR.rotation.x = stride * 0.18 - 0.08;
     }
 
-    // Eye glow color telegraph (hollow pale milky eyes when calm, fierce crimson when hunting)
+    // Eye glow color telegraph + swaying warm oil lantern flame
     const isAngry =
       ai.behavior === 'chase' || ai.behavior === 'windup' || ai.behavior === 'attack';
-    this.grannyRig.eyeMat.emissive.setHex(isAngry ? 0xff1e1e : 0x9ca4a8);
-    this.grannyRig.eyeMat.emissiveIntensity = isAngry ? 3.2 : 0.55;
+    this.grannyRig.eyeMat.emissive.setHex(isAngry ? 0xff1e1e : 0xb2bcc2);
+    this.grannyRig.eyeMat.emissiveIntensity = isAngry ? 3.4 : 0.95;
+    this.grannyRig.lanternFlameMat.emissiveIntensity =
+      2.3 + Math.sin(this.elapsed * 9.5) * 0.4;
   }
 
   private updateRaycastPrompt(): void {
@@ -3392,7 +3808,7 @@ export class HouseEngine {
     }
 
     this.raycaster.setFromCamera({ x: 0, y: 0 } as THREE.Vector2, this.camera);
-    this.raycaster.far = 3.1;
+    this.raycaster.far = 3.2;
     const hits = this.raycaster.intersectObjects(this.interactables, false);
 
     this.currentPromptTarget = null;
@@ -3406,7 +3822,26 @@ export class HouseEngine {
     if (!target) return;
     this.currentPromptTarget = target;
 
-    if (target.kind === 'pickup') {
+    if (target.kind === 'battery') {
+      this.promptText = '[E] Take Battery Cell';
+      this.promptSubtext = 'Recharges flashlight battery by +55%';
+    } else if (target.kind === 'breaker_box') {
+      if (this.powerRestored) {
+        this.promptText = 'Main Breaker Panel (Power Online)';
+        this.promptSubtext = 'Front Door mag-seal disengaged';
+      } else {
+        const hasFuse = this.hasItemInInventory('breaker_fuse') !== -1;
+        this.promptText = hasFuse
+          ? '[E] Install Breaker Fuse & Restore Power'
+          : 'Cellar Breaker Panel (Requires Breaker Fuse)';
+        this.promptSubtext = hasFuse
+          ? 'Restores lights & disengages Front Door mag-seal'
+          : 'Search Master Bedroom dresser upstairs for the Breaker Fuse';
+      }
+    } else if (target.kind === 'trap') {
+      this.promptText = '[E] Disarm Bear Trap';
+      this.promptSubtext = 'Snaps spring safely without injury';
+    } else if (target.kind === 'pickup') {
       const def = ITEM_DEFS[target.pickup.itemId];
       this.promptText = `[E] Take ${def.name}`;
       this.promptSubtext = def.description;
@@ -3439,16 +3874,17 @@ export class HouseEngine {
           Number(this.escapeLocks.padlockOpened) +
           Number(this.escapeLocks.deadboltOpened);
         this.promptText =
-          count === 4
+          count === 4 && this.powerRestored
             ? '[E] Open Front Door & Escape!'
-            : `[E] Front Escape Door (${count}/4 Locks Cleared)`;
+            : `[E] Front Escape Door (${count}/4 Locks)`;
         const needed: string[] = [];
         if (!this.escapeLocks.planksRemoved) needed.push('Crowbar');
         if (!this.escapeLocks.wireCut) needed.push('Wire Cutters');
         if (!this.escapeLocks.padlockOpened) needed.push('Padlock Key');
         if (!this.escapeLocks.deadboltOpened) needed.push('Master Key');
+        if (!this.powerRestored) needed.push('Cellar Power');
         this.promptSubtext =
-          needed.length > 0 ? `Remaining: ${needed.join(' · ')}` : 'All locks cleared!';
+          needed.length > 0 ? `Remaining: ${needed.join(' · ')}` : 'All locks & power cleared!';
       } else if (dr.collision.locked) {
         const req = def.lockedBy as ItemId;
         const has = this.hasItemInInventory(req) !== -1;
@@ -3467,8 +3903,17 @@ export class HouseEngine {
     this.camera.getWorldDirection(this.flashUniforms.uFlashDir.value);
     this.flashUniforms.uDustCenter.value.copy(this.camera.position);
 
-    const active =
-      this.phase === 'title' ? 0.35 : this.flashlightOn ? 1.0 : 0.0;
+    if (this.phase === 'playing' && this.flashlightOn) {
+      this.battery = Math.max(0, this.battery - 1.25 * dt);
+    }
+
+    let active = this.phase === 'title' ? 0.35 : this.flashlightOn ? 1.0 : 0.0;
+    if (this.phase === 'playing' && this.flashlightOn) {
+      if (this.battery <= 0.1) active = 0.24;
+      else if (this.battery < 18) {
+        active = Math.sin(this.elapsed * 31) * Math.cos(this.elapsed * 19) > -0.45 ? 0.92 : 0.32;
+      }
+    }
     this.flashUniforms.uFlashActive.value = active;
     this.flashlight.visible = active > 0.02;
 
@@ -3478,9 +3923,10 @@ export class HouseEngine {
         this.flashUniforms.uFlashDir.value,
       );
       this.occlusionRaycaster.near = 0.25;
-      this.occlusionRaycaster.far = 14.5;
+      this.occlusionRaycaster.far = this.battery <= 0.1 ? 8.5 : 19.5;
       const hits = this.occlusionRaycaster.intersectObjects(this.occlusionMeshes, false);
-      const targetDist = hits.length > 0 ? Math.max(0.6, hits[0].distance) : 13.5;
+      const defaultRange = this.battery <= 0.1 ? 7.5 : 18.0;
+      const targetDist = hits.length > 0 ? Math.max(0.6, hits[0].distance) : defaultRange;
       this.smoothFlashMaxDist = THREE.MathUtils.damp(
         this.smoothFlashMaxDist,
         targetDist,
@@ -3523,17 +3969,41 @@ export class HouseEngine {
     }
   }
 
+  private computeObjectiveHint(): string {
+    if (this.trappedTimer > 0) {
+      return 'Mash [E] or [Space] to pry free from the Bear Trap!';
+    }
+    if (!this.powerRestored) {
+      if (this.hasItemInInventory('breaker_fuse') !== -1) {
+        return 'Take the Breaker Fuse down to the Cellar Breaker Panel';
+      }
+      return 'Find the Breaker Fuse in the Master Bedroom upstairs';
+    }
+    const missing: string[] = [];
+    if (!this.escapeLocks.planksRemoved) missing.push('Crowbar');
+    if (!this.escapeLocks.wireCut) missing.push('Wire Cutters');
+    if (!this.escapeLocks.padlockOpened) missing.push('Padlock Key');
+    if (!this.escapeLocks.deadboltOpened) missing.push('Master Key');
+    if (missing.length > 0) {
+      const cleared = 4 - missing.length;
+      return `Front Door (${cleared}/4 Locks): find ${missing.slice(0, 2).join(' & ')}`;
+    }
+    return 'All locks & power cleared — escape through the Front Door!';
+  }
+
   private emitHud(): void {
     const dist = Math.hypot(this.grannyAI.x - this.px, this.grannyAI.z - this.pz) +
       Math.abs(this.grannyAI.y - this.py) * 1.4;
-    const alert: 'calm' | 'listening' | 'hunting' =
-      this.grannyAI.behavior === 'chase' ||
-      this.grannyAI.behavior === 'windup' ||
-      this.grannyAI.behavior === 'attack'
-        ? 'hunting'
-        : this.grannyAI.behavior === 'investigate' || this.grannyAI.behavior === 'search'
-          ? 'listening'
-          : 'calm';
+    const alert: 'calm' | 'listening' | 'hunting' | 'stunned' =
+      this.grannyAI.behavior === 'stunned'
+        ? 'stunned'
+        : this.grannyAI.behavior === 'chase' ||
+            this.grannyAI.behavior === 'windup' ||
+            this.grannyAI.behavior === 'attack'
+          ? 'hunting'
+          : this.grannyAI.behavior === 'investigate' || this.grannyAI.behavior === 'search'
+            ? 'listening'
+            : 'calm';
 
     this.onHudUpdate({
       phase: this.phase,
@@ -3543,13 +4013,18 @@ export class HouseEngine {
       maxDays: this.maxDays,
       elapsedSeconds: Math.floor(this.elapsed),
       stamina: Math.round(this.stamina),
+      battery: Math.round(this.battery),
       crouching: this.crouching,
       flashlightOn: this.flashlightOn,
+      powerRestored: this.powerRestored,
+      grannyStunnedSeconds:
+        this.grannyAI.behavior === 'stunned' ? Number(this.grannyAI.stunTimer.toFixed(1)) : 0,
       hidingIn: this.hidingSpot ? this.hidingSpot.def.name : null,
-      trappedProgress: this.trappedTimer > 0 ? Math.round((1 - this.trappedTimer / 2.0) * 100) : 0,
+      trappedProgress: this.trappedTimer > 0 ? Math.round((1 - this.trappedTimer / 2.4) * 100) : 0,
       inventory: [...this.inventory],
       activeSlot: this.activeSlot,
       escapeLocks: { ...this.escapeLocks },
+      objectiveHint: this.computeObjectiveHint(),
       promptText: this.promptText,
       promptSubtext: this.promptSubtext,
       noiseLevel: this.noiseMeter,

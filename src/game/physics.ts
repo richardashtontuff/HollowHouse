@@ -3,6 +3,7 @@ import {
   FLOOR_0_Y,
   FLOOR_1_Y,
   FLOOR_B1_Y,
+  HOUSE_BOUNDS,
   STAIR_ZONE,
 } from './levelData';
 import { DoorDef, WallAABB } from './types';
@@ -38,25 +39,26 @@ export interface CircleMoveResult {
  * objects from spontaneously snapping to the floor above.
  */
 export function groundHeightAt(x: number, z: number, currentY: number): number {
+  const cellarMinZ = Math.min(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+  const cellarMaxZ = Math.max(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
   const inCellarStair =
     x >= BASEMENT_STAIR_ZONE.minX &&
     x <= BASEMENT_STAIR_ZONE.maxX &&
-    z <= BASEMENT_STAIR_ZONE.topZ &&
-    z >= BASEMENT_STAIR_ZONE.bottomZ;
+    z >= cellarMinZ &&
+    z <= cellarMaxZ;
 
   if (inCellarStair) {
-    const t = (BASEMENT_STAIR_ZONE.topZ - z) /
-      (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ);
+    const t = (z - BASEMENT_STAIR_ZONE.topZ) /
+      (BASEMENT_STAIR_ZONE.bottomZ - BASEMENT_STAIR_ZONE.topZ);
     const stairY = Math.max(0, Math.min(1, t)) * FLOOR_B1_Y;
-    // The cellar stairs only attach to the kitchen floor at their top and to
-    // the cellar at their foot. This avoids snapping actors onto the ramp when
-    // they pass nearby at either level.
-    if (Math.abs(currentY - stairY) <= 1.1 || (currentY > -0.35 && stairY > -0.2)) {
+    // Only attach to the cellar ramp at the ground-floor rear entry (top) or
+    // when already descending/ascending inside the cellar stairwell.
+    if (Math.abs(currentY - stairY) <= 0.65 || (currentY > -0.35 && currentY < 0.45 && stairY > -0.35)) {
       return stairY;
     }
   }
 
-  if (currentY < -0.8 && x >= 1.3 && x <= 11.2 && z >= -6.1 && z <= 12.6) {
+  if (currentY < -0.9 && x >= 2.2 && x <= 16.0 && z >= -8.8 && z <= 18.2) {
     return FLOOR_B1_Y;
   }
 
@@ -69,15 +71,15 @@ export function groundHeightAt(x: number, z: number, currentY: number): number {
     // Only follow the grand-stair ramp when already on it. The open space
     // beneath the flight stays at ground level instead of snapping to its height.
     if (
-      Math.abs(currentY - stairY) <= 0.42 ||
-      (currentY <= 0.35 && stairY <= 0.2) ||
-      (currentY >= FLOOR_1_Y - 0.35 && stairY >= FLOOR_1_Y - 0.2)
+      Math.abs(currentY - stairY) <= 0.55 ||
+      (currentY <= 0.35 && stairY <= 0.25) ||
+      (currentY >= FLOOR_1_Y - 0.35 && stairY >= FLOOR_1_Y - 0.25)
     ) {
       return stairY;
     }
   }
 
-  if (currentY > FLOOR_1_Y - 0.9 && isUpperFloorAt(x, z)) {
+  if (currentY > FLOOR_1_Y - 1.0 && isUpperFloorAt(x, z)) {
     return FLOOR_1_Y;
   }
   return FLOOR_0_Y;
@@ -85,10 +87,10 @@ export function groundHeightAt(x: number, z: number, currentY: number): number {
 
 /** True where an upper-floor slab actually exists (the stairwell is a hole). */
 export function isUpperFloorAt(x: number, z: number): boolean {
-  const inWestSlab = x >= -11.0 && x <= 1.4 && z >= -8.2 && z <= 12.2;
-  const inSouthSlab = x >= 1.4 && x <= 11.4 && z >= 1.8 && z <= 12.2;
-  const inNorthSlab = x >= 1.4 && x <= 11.4 && z >= -8.2 && z <= -5.5;
-  const inEastSlab = x >= 4.0 && x <= 11.2 && z >= -5.65 && z <= 1.85;
+  const inWestSlab = x >= -16.2 && x <= 2.0 && z >= -12.2 && z <= 18.2;
+  const inSouthSlab = x > 2.0 && x <= 16.2 && z >= 2.8 && z <= 18.2;
+  const inNorthSlab = x > 2.0 && x <= 16.2 && z >= -12.2 && z <= -8.2;
+  const inEastSlab = x >= 5.6 && x <= 16.2 && z > -8.2 && z < 2.8;
   return inWestSlab || inSouthSlab || inNorthSlab || inEastSlab;
 }
 
@@ -107,7 +109,7 @@ export function getDoorCollider(door: DoorCollisionState): DoorCollider {
   // Three.js rotates +X toward -Z and +Z toward +X for positive Y rotation.
   const axisX = closedX * cos + closedZ * sin;
   const axisZ = -closedX * sin + closedZ * cos;
-  const baseY = def.floor === 1 ? FLOOR_1_Y : FLOOR_0_Y;
+  const baseY = def.floor === 1 ? FLOOR_1_Y : def.floor === -1 ? FLOOR_B1_Y : FLOOR_0_Y;
 
   return {
     centerX: def.hingeX + axisX * def.width * 0.5,
@@ -227,12 +229,14 @@ function stairSurfaceHeightAt(x: number, z: number, stairId: string): number | n
     return Math.max(0, Math.min(1, t)) * FLOOR_1_Y;
   }
   if (stairId.startsWith('stair_cellar_step_')) {
+    const cellarMinZ = Math.min(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+    const cellarMaxZ = Math.max(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
     if (
       x < BASEMENT_STAIR_ZONE.minX - 0.08 || x > BASEMENT_STAIR_ZONE.maxX + 0.08 ||
-      z > BASEMENT_STAIR_ZONE.topZ + 0.08 || z < BASEMENT_STAIR_ZONE.bottomZ - 0.08
+      z < cellarMinZ - 0.08 || z > cellarMaxZ + 0.08
     ) return null;
-    const t = (BASEMENT_STAIR_ZONE.topZ - z) /
-      (BASEMENT_STAIR_ZONE.topZ - BASEMENT_STAIR_ZONE.bottomZ);
+    const t = (z - BASEMENT_STAIR_ZONE.topZ) /
+      (BASEMENT_STAIR_ZONE.bottomZ - BASEMENT_STAIR_ZONE.topZ);
     return Math.max(0, Math.min(1, t)) * FLOOR_B1_Y;
   }
   return null;
@@ -274,7 +278,7 @@ export function resolveCircleWallCollisions(
       const stairSurface = stairSurfaceHeightAt(rx, rz, wall.id);
       // A character whose feet track the corresponding ramp is walking on that
       // flight; otherwise the same tread acts as a hard ceiling/blocker from below.
-      const stairTolerance = wall.id.startsWith('stair_main_step_') ? 0.48 : 1.1;
+      const stairTolerance = wall.id.startsWith('stair_main_step_') ? 0.55 : 0.65;
       if (stairSurface !== null && Math.abs(y - stairSurface) <= stairTolerance) continue;
       const result = resolveCircleAABB(rx, rz, radius, wall);
       if (result.overlapped) {
@@ -295,8 +299,8 @@ export function resolveCircleWallCollisions(
   }
 
   // Keep actors inside the exterior even after a large frame delta.
-  rx = Math.max(-10.5, Math.min(10.5, rx));
-  rz = Math.max(-7.5, Math.min(11.6, rz));
+  rx = Math.max(HOUSE_BOUNDS.walkMinX, Math.min(HOUSE_BOUNDS.walkMaxX, rx));
+  rz = Math.max(HOUSE_BOUNDS.walkMinZ, Math.min(HOUSE_BOUNDS.walkMaxZ, rz));
   return { x: rx, z: rz };
 }
 

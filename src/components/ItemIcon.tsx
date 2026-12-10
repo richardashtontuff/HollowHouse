@@ -56,6 +56,15 @@ export function ItemIcon({ itemId, className = 'w-6 h-6' }: ItemIconProps) {
           <path d="M18 6L20 4" stroke="#d4e0eb" strokeWidth="2.6" strokeLinecap="round" />
         </svg>
       );
+    case 'breaker_fuse':
+      return (
+        <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
+          <rect x="4" y="8" width="4" height="8" rx="1" fill="#c98842" stroke="#18120c" strokeWidth="1.4" />
+          <rect x="16" y="8" width="4" height="8" rx="1" fill="#c98842" stroke="#18120c" strokeWidth="1.4" />
+          <rect x="8" y="8.5" width="8" height="7" fill="#233742" stroke="#5cc8dc" strokeWidth="1.4" />
+          <path d="M12.6 9.5L10.4 12.2H12.2L11.3 14.7L13.7 11.9H11.9L12.6 9.5Z" fill="#7ae2f5" />
+        </svg>
+      );
     case 'glass_bottle':
       return (
         <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">

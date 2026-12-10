@@ -21,6 +21,9 @@ interface TouchControlsProps {
 function deriveInteractShortLabel(promptText: string | null): string {
   if (!promptText) return 'Interact';
   const upper = promptText.toUpperCase();
+  if (upper.includes('DISARM')) return 'Disarm';
+  if (upper.includes('BATTERY')) return 'Charge';
+  if (upper.includes('BREAKER') || upper.includes('POWER') || upper.includes('FUSE')) return 'Power';
   if (upper.includes('TAKE')) return 'Take';
   if (upper.includes('UNLOCK')) return 'Unlock';
   if (upper.includes('HIDE')) return 'Hide';

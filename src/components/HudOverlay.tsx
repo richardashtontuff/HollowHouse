@@ -91,8 +91,8 @@ export function HudOverlay({
       className="fixed inset-0 pointer-events-none touch-none select-none z-10"
       style={{ boxShadow: dangerVignette }}
     >
-      {/* Top-Left: Unified Architectural Manor Header, Exit Locks & Acoustic Stealth */}
-      <div className="absolute top-2.5 left-2.5 sm:top-4 sm:left-4 stitch-panel rounded-md px-2.5 py-2 sm:px-3.5 sm:py-2.5 flex flex-col gap-1.5 sm:gap-2 max-w-[186px] sm:max-w-none sm:min-w-[300px]">
+      {/* Top-Left: Unified Architectural Manor Header, Exit Locks, Power & Acoustic Stealth */}
+      <div className="absolute top-2.5 left-2.5 sm:top-4 sm:left-4 stitch-panel rounded-md px-2.5 py-2 sm:px-3.5 sm:py-2.5 flex flex-col gap-1.5 sm:gap-2 max-w-[215px] sm:max-w-[350px] sm:min-w-[310px]">
         <div className="flex items-baseline justify-between gap-2 sm:gap-4 border-b border-[#d4a64a]/18 pb-1">
           <div className="flex items-baseline gap-2">
             <span className="font-display text-base sm:text-xl font-bold tracking-wider text-[#f3ece0] tabular-nums hud-text-shadow whitespace-nowrap">
@@ -102,15 +102,19 @@ export function HudOverlay({
               {formatClock(hud.elapsedSeconds)}
             </span>
           </div>
-          <span className="hidden sm:inline font-ui text-xs font-bold uppercase tracking-wider text-[#e2b85e] truncate max-w-[140px]">
+          <span className="hidden sm:inline font-ui text-xs font-bold uppercase tracking-wider text-[#e2b85e] truncate max-w-[145px]">
             {hud.roomName}
           </span>
         </div>
 
-        {/* Exit Barrier Status Strip (zero pills) */}
+        {/* Exit Barrier & House Power Status Strip (zero pills) */}
         <div className="flex items-center justify-between gap-2 sm:gap-3 font-ui text-[11px] sm:text-xs uppercase tracking-wider">
           <span className="text-[#9e917e] font-semibold whitespace-nowrap">
             Exit <span className="font-mono-hud text-[#e2b85e] font-bold tabular-nums ml-0.5">{locksCleared}/4</span>
+            <span className="text-[#4a3f32] mx-1">·</span>
+            <span className={hud.powerRestored ? 'text-[#7fd496]' : 'text-[#5cc8dc]'}>
+              {hud.powerRestored ? 'PWR ON' : 'PWR OFF'}
+            </span>
           </span>
           <div className="flex items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] tracking-wide font-semibold">
             {[
@@ -133,26 +137,35 @@ export function HudOverlay({
           </div>
         </div>
 
+        {/* Concise Single-Line Objective Hint */}
+        <div className="hidden sm:block text-[11px] font-ui text-[#cfc4b0] truncate leading-tight">
+          {hud.objectiveHint}
+        </div>
+
         {/* Stealth Alert State & 5-Bar Acoustic Waveform */}
         <div className="flex items-center justify-between gap-2 sm:gap-3 pt-1 border-t border-[#d4a64a]/12 font-ui">
           <span
             className={`text-[10px] sm:text-xs uppercase tracking-wider font-bold truncate ${
-              hud.grannyAlert === 'hunting'
-                ? 'text-[#eb5e54]'
-                : hud.grannyAlert === 'listening'
-                  ? 'text-[#eab250]'
-                  : 'text-[#9ab8a0]'
+              hud.grannyAlert === 'stunned'
+                ? 'text-[#5cc8dc]'
+                : hud.grannyAlert === 'hunting'
+                  ? 'text-[#eb5e54]'
+                  : hud.grannyAlert === 'listening'
+                    ? 'text-[#eab250]'
+                    : 'text-[#9ab8a0]'
             }`}
           >
             {hud.hidingIn
               ? 'HIDDEN'
-              : hud.grannyAlert === 'hunting'
-                ? 'SPOTTED — RUN'
-                : hud.grannyAlert === 'listening'
-                  ? 'INVESTIGATING'
-                  : hud.crouching
-                    ? 'CROUCHED'
-                    : 'UNDETECTED'}
+              : hud.grannyAlert === 'stunned'
+                ? `STUNNED (${hud.grannyStunnedSeconds.toFixed(1)}s)`
+                : hud.grannyAlert === 'hunting'
+                  ? 'SPOTTED — RUN'
+                  : hud.grannyAlert === 'listening'
+                    ? 'INVESTIGATING'
+                    : hud.crouching
+                      ? 'CROUCHED'
+                      : 'UNDETECTED'}
           </span>
 
           <div
@@ -317,18 +330,18 @@ export function HudOverlay({
 
       {hud.trappedProgress > 0 && (
         <div className="absolute top-28 sm:top-32 left-1/2 -translate-x-1/2 px-5 py-2 rounded-md bg-[#260b0b]/94 border border-[#b3382d] font-ui text-xs font-bold uppercase tracking-wider text-[#f5d0cc] whitespace-nowrap">
-          Bear Trap Clamped — Breaking Free {hud.trappedProgress}%
+          Bear Trap Clamped — Mash [E] / [Space] · {hud.trappedProgress}%
         </div>
       )}
 
-      {/* Bottom-Center: 4-Slot Obsidian & Brass Inventory Hotbar + Stamina Telemetry */}
+      {/* Bottom-Center: 4-Slot Obsidian & Brass Inventory Hotbar + Stamina & Battery Telemetry */}
       <div
         className={`absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 pointer-events-auto transition-all ${
           touchControlsVisible ? 'bottom-[128px] md:bottom-4' : 'bottom-4'
         }`}
         onPointerDown={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2.5 font-ui text-[11px] sm:text-xs hud-text-shadow">
+        <div className="flex flex-wrap items-center justify-center gap-2 font-ui text-[11px] sm:text-xs hud-text-shadow">
           {activeItemDef && (
             <span className="text-[#e2b85e] font-bold tracking-wide">
               {activeItemDef.name}
@@ -338,14 +351,38 @@ export function HudOverlay({
             <span className="text-[10px] uppercase tracking-wider text-[#b5a792] font-semibold">
               Stamina
             </span>
-            <div className="w-16 sm:w-24 h-1.5 bg-[#1a1917] border border-[#3d352a] rounded-xs overflow-hidden">
+            <div className="w-14 sm:w-20 h-1.5 bg-[#1a1917] border border-[#3d352a] rounded-xs overflow-hidden">
               <div
                 className="h-full bg-[#d4a64a]"
                 style={{ width: `${hud.stamina}%` }}
               />
             </div>
             <span className="font-mono-hud text-[10px] text-[#e2b85e] tabular-nums w-6 text-right">
-              {hud.stamina}
+              {Math.round(hud.stamina)}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 stitch-panel px-2.5 py-0.5 rounded">
+            <span className="text-[10px] uppercase tracking-wider text-[#b5a792] font-semibold">
+              Battery
+            </span>
+            <div className="w-14 sm:w-20 h-1.5 bg-[#1a1917] border border-[#3d352a] rounded-xs overflow-hidden">
+              <div
+                className={`h-full ${
+                  hud.battery <= 18
+                    ? 'bg-[#e05a4f]'
+                    : hud.flashlightOn
+                      ? 'bg-[#5cc8dc]'
+                      : 'bg-[#7aa088]'
+                }`}
+                style={{ width: `${hud.battery}%` }}
+              />
+            </div>
+            <span
+              className={`font-mono-hud text-[10px] tabular-nums w-7 text-right ${
+                hud.battery <= 18 ? 'text-[#f08c84]' : 'text-[#87dceb]'
+              }`}
+            >
+              {Math.round(hud.battery)}%
             </span>
           </div>
         </div>

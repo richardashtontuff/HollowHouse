@@ -66,15 +66,16 @@ float portalShadowVisibility(vec3 samplePosition, int portalIndex) {
   if (clipPosition.w <= 0.0) return 1.0;
   vec3 ndc = clipPosition.xyz / clipPosition.w;
   vec2 uv = ndc.xy * 0.5 + 0.5;
-  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 1.0;
+  float depth01 = ndc.z * 0.5 + 0.5;
+  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0 || depth01 <= 0.0 || depth01 >= 1.0) return 1.0;
 
   vec4 rect = uPortalShadowRect[portalIndex];
   vec2 atlasUv = rect.xy + clamp(uv, vec2(0.001), vec2(0.999)) * rect.zw;
   vec2 cameraRange = uPortalShadowRange[portalIndex];
   float packedDepth = decodePackedDepth(texture2D(uPortalShadowAtlas, atlasUv));
-  float sampleDistance = -perspectiveDepthToViewZ(ndc.z * 0.5 + 0.5, cameraRange.x, cameraRange.y);
-  float occluderDistance = -perspectiveDepthToViewZ(packedDepth, cameraRange.x, cameraRange.y);
-  float bias = 0.07 + sampleDistance * 0.008;
+  float sampleDistance = mix(cameraRange.x, cameraRange.y, depth01);
+  float occluderDistance = mix(cameraRange.x, cameraRange.y, packedDepth);
+  float bias = 0.06 + sampleDistance * 0.006;
   return 1.0 - smoothstep(
     occluderDistance + bias - 0.055,
     occluderDistance + bias + 0.055,
@@ -136,7 +137,7 @@ void main() {
   float linearDepth = (uCameraNear * uCameraFar)
     / (uCameraFar - depth * (uCameraFar - uCameraNear));
   float forwardDistance = linearDepth / max(dot(rayDirection, uCameraForward), 0.12);
-  float maxDistance = min(forwardDistance, 34.0);
+  float maxDistance = min(forwardDistance, 30.0);
   float stepSize = maxDistance / float(RT_VOLUME_STEPS);
   float jitter = hash12(gl_FragCoord.xy + fract(uTime) * 173.17) * stepSize;
 
@@ -150,9 +151,9 @@ void main() {
     vec3 samplePosition = rayOrigin + rayDirection * distanceAlongRay;
 
     float broadNoise = texture(uNoise, samplePosition * 0.19 + noiseDrift).r;
-    float fineNoise = texture(uNoise, samplePosition * 1.35 - noiseDrift * 2.4).r;
-    float motes = smoothstep(0.56, 0.88, fineNoise);
-    float dust = 0.18 + broadNoise * 0.55 + motes * 0.9;
+    float fineNoise = texture(uNoise, samplePosition * 1.15 - noiseDrift * 2.0).r;
+    float motes = smoothstep(0.58, 0.9, fineNoise);
+    float dust = 0.34 + broadNoise * 0.44 + motes * 0.28;
     float density = dust * 0.055;
     vec3 stepScattering = vec3(0.0);
 
@@ -299,7 +300,7 @@ export class VolumetricPass extends Pass {
   private readonly lowQuality: boolean;
   private readonly shadowTileSize: number;
   private readonly portalShadowAtlas: THREE.WebGLRenderTarget;
-  private readonly portalShadowCameras: THREE.PerspectiveCamera[];
+  private readonly portalShadowCameras: THREE.OrthographicCamera[];
   private readonly portalShadowMatrices: THREE.Matrix4[];
   private readonly flashShadowTarget: THREE.WebGLRenderTarget;
   private readonly flashShadowCamera: THREE.PerspectiveCamera;
@@ -321,7 +322,7 @@ export class VolumetricPass extends Pass {
     this.scene = scene;
     this.previousClearColor = new THREE.Color();
     this.lowQuality = lowQuality;
-    this.shadowTileSize = lowQuality ? 256 : 512;
+    this.shadowTileSize = lowQuality ? 128 : 512;
     this.portalCount = VOLUME_PORTALS.length;
     this.noiseTexture = createNoiseTexture();
     this.volumeTarget = new THREE.WebGLRenderTarget(1, 1, {
@@ -372,11 +373,22 @@ export class VolumetricPass extends Pass {
     for (let i = 0; i < this.portalCount; i++) {
       const portal = VOLUME_PORTALS[i];
       const center = new THREE.Vector3(...portal.center);
+      const normal = new THREE.Vector3(...portal.normal).normalize();
       const lightDirection = new THREE.Vector3(...portal.lightDirection).normalize();
-      const shadowCamera = new THREE.PerspectiveCamera(90, 1, 0.05, portal.range + 4.0);
-      shadowCamera.position.copy(center).addScaledVector(lightDirection, 0.16);
+      const halfW = portal.halfU + 0.35;
+      const halfH = portal.halfV + 0.14;
+      const shadowCamera = new THREE.OrthographicCamera(
+        -halfW,
+        halfW,
+        halfH,
+        -halfH,
+        0.02,
+        portal.range + 4.0,
+      );
+      // Place ortho shadow camera strictly inside the room past exterior wall/trim thickness.
+      shadowCamera.position.copy(center).addScaledVector(normal, -0.14);
       shadowCamera.up.fromArray(portal.vAxis);
-      shadowCamera.lookAt(center.clone().addScaledVector(lightDirection, 5.0));
+      shadowCamera.lookAt(shadowCamera.position.clone().addScaledVector(lightDirection, 5.0));
       shadowCamera.updateMatrixWorld(true);
       this.portalShadowCameras.push(shadowCamera);
       this.portalShadowMatrices.push(
@@ -397,7 +409,7 @@ export class VolumetricPass extends Pass {
       stencilBuffer: false,
     });
     this.flashShadowTarget.texture.name = 'VolumetricFlashlightShadow';
-    this.flashShadowCamera = new THREE.PerspectiveCamera(60, 1, 0.08, 14.0);
+    this.flashShadowCamera = new THREE.PerspectiveCamera(60, 1, 0.08, 18.0);
     this.flashShadowMatrix = new THREE.Matrix4();
 
     const portalCenters = VOLUME_PORTALS.map((portal) => new THREE.Vector3(...portal.center));
@@ -426,7 +438,7 @@ export class VolumetricPass extends Pass {
       uPortalShadowRange: { value: portalShadowRanges },
       uFlashShadowMap: { value: this.flashShadowTarget.texture },
       uFlashShadowMatrix: { value: this.flashShadowMatrix },
-      uFlashShadowRange: { value: new THREE.Vector2(0.08, 14.0) },
+      uFlashShadowRange: { value: new THREE.Vector2(0.08, 18.0) },
       uCameraWorld: { value: new THREE.Matrix4() },
       uInverseProjection: { value: new THREE.Matrix4() },
       uCameraPosition: { value: new THREE.Vector3() },
@@ -448,14 +460,14 @@ export class VolumetricPass extends Pass {
       uFlashPosition: { value: new THREE.Vector3() },
       uFlashDirection: { value: new THREE.Vector3(0, 0, -1) },
       uFlashActive: { value: 1 },
-      uFlashMaxDistance: { value: 11.5 },
+      uFlashMaxDistance: { value: 15.5 },
       uFlashCosInner: { value: Math.cos(0.24) },
       uFlashCosOuter: { value: Math.cos(0.46) },
     };
 
     this.raymarchMaterial = new THREE.ShaderMaterial({
       defines: {
-        RT_VOLUME_STEPS: lowQuality ? 10 : 28,
+        RT_VOLUME_STEPS: lowQuality ? 14 : 28,
         RT_VOLUME_PORTAL_COUNT: this.portalCount,
       },
       uniforms: this.raymarchUniforms,
@@ -607,7 +619,7 @@ export class VolumetricPass extends Pass {
   }
 
   setSize(width: number, height: number): void {
-    const scale = 0.5;
+    const scale = this.lowQuality ? 0.36 : 0.5;
     const volumeWidth = Math.max(1, Math.floor(width * scale));
     const volumeHeight = Math.max(1, Math.floor(height * scale));
     this.volumeTarget.setSize(volumeWidth, volumeHeight);

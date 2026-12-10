@@ -77,7 +77,7 @@ export function Modals({
           </svg>
 
           <p className="text-base text-[#d5cbb7] font-ui font-medium leading-relaxed max-w-md mb-6 tracking-wide">
-            Five nights to unseal all four front-door locks and escape. Move crouched, slip inside wardrobes or under beds, and distract the Keeper with thrown decoys.
+            Five nights to restore the cellar breaker, unseal all four front-door locks, and escape. Conserve flashlight cells, hide under beds or in wardrobes, and hurl bottles at the Keeper to stun her.
           </p>
 
           {/* Segmented Difficulty Switcher */}
@@ -207,10 +207,10 @@ export function Modals({
             </div>
             <div className="bg-[#15171d] border border-[#453a2d] rounded-md p-2.5">
               <div className="text-[10px] uppercase tracking-wider text-[#8f8474]">
-                {won ? 'Days Used' : 'Locks Cleared'}
+                {won ? 'Days Used' : 'Locks · Power'}
               </div>
               <div className="text-lg font-bold text-[#ece6da] tabular-nums mt-0.5">
-                {won ? `${hud.day}/${hud.maxDays}` : `${locksCleared}/4`}
+                {won ? `${hud.day}/${hud.maxDays}` : `${locksCleared}/4 · ${hud.powerRestored ? 'ON' : 'OFF'}`}
               </div>
             </div>
             <div className="bg-[#15171d] border border-[#453a2d] rounded-md p-2.5">
