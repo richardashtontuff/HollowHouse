@@ -306,8 +306,13 @@ export class VolumetricPass extends Pass {
   private readonly flashShadowCamera: THREE.PerspectiveCamera;
   private readonly flashShadowMatrix: THREE.Matrix4;
   private readonly hiddenShadowObjects: Array<{ object: THREE.Object3D; visible: boolean }> = [];
+  private readonly shadowExcludedObjects: THREE.Object3D[] = [];
+  private shadowExclusionsPrepared = false;
   private shadowDirty = true;
   private lastShadowRefresh = -1000;
+  private lastFlashlightShadowRefresh = -Infinity;
+  private readonly lastFlashlightShadowPosition = new THREE.Vector3();
+  private readonly lastFlashlightShadowDirection = new THREE.Vector3(0, 0, -1);
   private readonly volumeTarget: THREE.WebGLRenderTarget;
   private readonly raymarchMaterial: THREE.ShaderMaterial;
   private readonly compositeMaterial: THREE.ShaderMaterial;
@@ -520,12 +525,26 @@ export class VolumetricPass extends Pass {
   }
 
   private hideShadowExcludedObjects(): void {
+    if (!this.shadowExclusionsPrepared) {
+      this.scene.traverse((object) => {
+        if (!this.isShadowExcluded(object)) return;
+        // Hiding an explicitly excluded parent already hides its entire subtree.
+        let parent = object.parent;
+        while (parent) {
+          if (parent.userData.volumetricShadowExclude === true) return;
+          parent = parent.parent;
+        }
+        this.shadowExcludedObjects.push(object);
+      });
+      this.shadowExclusionsPrepared = true;
+    }
+
     this.hiddenShadowObjects.length = 0;
-    this.scene.traverse((object) => {
-      if (!this.isShadowExcluded(object)) return;
-      this.hiddenShadowObjects.push({ object, visible: object.visible });
+    for (const object of this.shadowExcludedObjects) {
+      if (!object.visible) continue;
+      this.hiddenShadowObjects.push({ object, visible: true });
       object.visible = false;
-    });
+    }
   }
 
   private restoreShadowExcludedObjects(): void {
@@ -558,7 +577,19 @@ export class VolumetricPass extends Pass {
 
   private renderShadowMaps(renderer: THREE.WebGLRenderer, timeSeconds: number): void {
     const refreshPortals = this.shadowDirty && timeSeconds - this.lastShadowRefresh > (this.lowQuality ? 0.24 : 0.12);
-    const refreshFlashlight = (this.raymarchUniforms.uFlashActive.value as number) > 0.01;
+    const flashPosition = this.raymarchUniforms.uFlashPosition.value as THREE.Vector3;
+    const flashDirection = this.raymarchUniforms.uFlashDirection.value as THREE.Vector3;
+    const hasFlashlightShadow = Number.isFinite(this.lastFlashlightShadowRefresh);
+    const flashlightMoved = !hasFlashlightShadow ||
+      flashPosition.distanceToSquared(this.lastFlashlightShadowPosition) > 0.18 * 0.18;
+    const flashlightTurned = !hasFlashlightShadow ||
+      flashDirection.dot(this.lastFlashlightShadowDirection) < 0.9994;
+    const flashlightShadowAge = timeSeconds - this.lastFlashlightShadowRefresh;
+    const refreshFlashlight =
+      (this.raymarchUniforms.uFlashActive.value as number) > 0.01 &&
+      (flashlightMoved ||
+        flashlightTurned ||
+        flashlightShadowAge >= (this.lowQuality ? 0.1 : 0.05));
     if (!refreshPortals && !refreshFlashlight) return;
 
     const previousOverride = this.scene.overrideMaterial;
@@ -603,6 +634,9 @@ export class VolumetricPass extends Pass {
         renderer.setRenderTarget(this.flashShadowTarget);
         renderer.clear(true, true, false);
         renderer.render(this.scene, this.flashShadowCamera);
+        this.lastFlashlightShadowPosition.copy(flashPosition);
+        this.lastFlashlightShadowDirection.copy(flashDirection);
+        this.lastFlashlightShadowRefresh = timeSeconds;
       }
     } finally {
       this.restoreShadowExcludedObjects();

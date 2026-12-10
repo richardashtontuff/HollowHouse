@@ -138,7 +138,7 @@ export function HudOverlay({
         </div>
 
         {/* Concise Single-Line Objective Hint */}
-        <div className="hidden sm:block text-[11px] font-ui text-[#cfc4b0] truncate leading-tight">
+        <div className="block text-[10px] sm:text-[11px] font-ui text-[#cfc4b0] leading-tight line-clamp-2 sm:truncate">
           {hud.objectiveHint}
         </div>
 
@@ -315,7 +315,7 @@ export function HudOverlay({
 
       {/* Day Banner or Toast Feedback */}
       {hud.dayBanner && (
-        <div className="absolute top-16 sm:top-20 left-1/2 -translate-x-1/2 px-5 sm:px-6 py-2 sm:py-2.5 rounded-md bg-[#160b0c]/94 border border-[#8c2b24] text-center shadow-2xl max-w-[92vw]">
+        <div className="absolute top-40 sm:top-20 left-1/2 -translate-x-1/2 w-max max-w-[92vw] px-3 sm:px-6 py-2 sm:py-2.5 rounded-md bg-[#160b0c]/94 border border-[#8c2b24] text-center shadow-2xl">
           <div className="font-display text-xs sm:text-base tracking-widest uppercase font-bold text-[#f2ded6]">
             {hud.dayBanner}
           </div>

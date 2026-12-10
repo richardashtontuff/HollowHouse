@@ -1025,15 +1025,33 @@ export function buildContainerRig(def: ContainerDef, textures: HouseTextures): B
     lowKnob.position.set(0, 0.42, 0.44);
     root.add(lowFront, lowKnob);
 
-    const drawerBox = new THREE.Mesh(new THREE.BoxGeometry(1.14, 0.28, 0.68), woodMat);
-    drawerBox.position.set(0, 0.82, 0.1);
+    // Build an open-topped drawer so the item spawned inside can be seen and
+    // picked up once the drawer slides forward, rather than being buried inside
+    // one solid box mesh.
+    const drawerBottom = new THREE.Mesh(new THREE.BoxGeometry(1.14, 0.05, 0.66), woodMat);
+    drawerBottom.name = 'drawer-bottom';
+    drawerBottom.position.set(0, 0.7, 0.1);
+    const drawerSideGeo = new THREE.BoxGeometry(0.055, 0.2, 0.66);
+    const drawerSideL = new THREE.Mesh(drawerSideGeo, woodMat);
+    drawerSideL.name = 'drawer-side-left';
+    drawerSideL.position.set(-0.54, 0.82, 0.1);
+    const drawerSideR = new THREE.Mesh(drawerSideGeo, woodMat);
+    drawerSideR.name = 'drawer-side-right';
+    drawerSideR.position.set(0.54, 0.82, 0.1);
+    const drawerBack = new THREE.Mesh(new THREE.BoxGeometry(1.14, 0.2, 0.055), woodMat);
+    drawerBack.name = 'drawer-back';
+    drawerBack.position.set(0, 0.82, -0.23);
+    const drawerFront = new THREE.Mesh(new THREE.BoxGeometry(1.14, 0.28, 0.055), woodMat);
+    drawerFront.name = 'drawer-front';
+    drawerFront.position.set(0, 0.82, 0.43);
     const handle = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.04, 0.06), brassMat);
-    handle.position.set(0, 0.82, 0.46);
-    openPivot.add(drawerBox, handle);
-    itemAnchor.position.set(0, 0.78, 0.18);
+    handle.name = 'drawer-handle';
+    handle.position.set(0, 0.82, 0.47);
+    openPivot.add(drawerBottom, drawerSideL, drawerSideR, drawerBack, drawerFront, handle);
+    itemAnchor.position.set(0, 0.8, 0.1);
     openPivot.add(itemAnchor);
     root.add(openPivot);
-    interactMeshes.push(body, drawerBox, handle);
+    interactMeshes.push(body, drawerFront, handle);
   } else if (def.kind === 'safe') {
     const safeOuter = new THREE.Mesh(new THREE.BoxGeometry(1.12, 1.32, 0.96), ironMat);
     safeOuter.position.y = 0.66;
@@ -1061,7 +1079,9 @@ export function buildContainerRig(def: ContainerDef, textures: HouseTextures): B
     openPivot.add(doorLeaf, dial, dialFace, spoke);
     root.add(openPivot);
 
-    itemAnchor.position.set(0, 0.56, 0.32);
+    // Keep contents just outside the recessed face: the safe shell itself is a
+    // solid box, so an interior anchor would leave keys visually buried in metal.
+    itemAnchor.position.set(0, 0.82, 0.6);
     root.add(itemAnchor);
     interactMeshes.push(safeOuter, doorLeaf, dial, dialFace);
   } else if (def.kind === 'vent') {
@@ -1087,7 +1107,9 @@ export function buildContainerRig(def: ContainerDef, textures: HouseTextures): B
     openPivot.add(screwL, screwR);
     root.add(openPivot);
 
-    itemAnchor.position.set(0, -0.08, 0.05);
+    // Place the key just in front of the grille so it is raycastable after the
+    // vent slats open; the vent cavity is dark solid geometry behind the frame.
+    itemAnchor.position.set(0, -0.08, 0.22);
     root.add(itemAnchor);
     interactMeshes.push(frame, ...openPivot.children);
   } else {
@@ -1116,7 +1138,9 @@ export function buildContainerRig(def: ContainerDef, textures: HouseTextures): B
     openPivot.add(lid, latch);
     root.add(openPivot);
 
-    itemAnchor.position.set(0, 0.58, 0.05);
+    // The chest body is a solid mesh rather than an open cavity, so lift the
+    // spawned contents above its rim when the lid swings open.
+    itemAnchor.position.set(0, 0.82, 0.05);
     root.add(itemAnchor);
     interactMeshes.push(chestBody, lid);
   }

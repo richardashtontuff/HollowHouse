@@ -87,6 +87,53 @@ const CONTAINER_LABEL_LAYOUT: Record<
   cont_cellar_chest: { dx: 0, dy: -0.92, anchor: 'middle', text: 'Cellar Chest' },
 };
 
+const OBJECTIVE_ROUTE: {
+  title: string;
+  detail: string;
+  isComplete: (hud: HudSnapshot) => boolean;
+}[] = [
+  {
+    title: '1 · Restore cellar power',
+    detail: 'Search the upstairs Master Bedroom Dresser for the Breaker Fuse; install it at the Cellar Breaker Panel.',
+    isComplete: (h) => h.powerRestored,
+  },
+  {
+    title: '2 · Open the Study',
+    detail: 'Find the Study Key in the Kitchen Counter Drawer and use it on the locked Study Door.',
+    isComplete: (h) => h.unlockedDoorIds.includes('door_study'),
+  },
+  {
+    title: '3 · Cut the alarm wire & open the Attic',
+    detail: 'Search the Study Workbench Drawer for Wire Cutters. Use them at the Front Door to cut the alarm wire, then unlock the Attic Door.',
+    isComplete: (h) => h.escapeLocks.wireCut && h.unlockedDoorIds.includes('door_attic'),
+  },
+  {
+    title: '4 · Remove the front-door planks',
+    detail: 'Search the Attic Storage Chest for a Crowbar, then use it at the Front Door.',
+    isComplete: (h) => h.escapeLocks.planksRemoved,
+  },
+  {
+    title: '5 · Unlock the padlock',
+    detail: 'Take the Padlock Key from the Cellar Supply Chest and use it at the Front Door.',
+    isComplete: (h) => h.escapeLocks.padlockOpened,
+  },
+  {
+    title: '6 · Open the master deadbolt',
+    detail: 'Get the Screwdriver from the Parlor Chest. Use it on the Upper Gallery Wall Vent for the Safe Key; open the Study Iron Safe for the Master Key, then use it at the Front Door.',
+    isComplete: (h) => h.escapeLocks.deadboltOpened,
+  },
+  {
+    title: '7 · Escape',
+    detail: 'When cellar power is on and all four locks are cleared, return to the Front Door and press [E].',
+    isComplete: (h) =>
+      h.powerRestored &&
+      h.escapeLocks.planksRemoved &&
+      h.escapeLocks.wireCut &&
+      h.escapeLocks.padlockOpened &&
+      h.escapeLocks.deadboltOpened,
+  },
+];
+
 function FloorBlueprint({
   floor,
   hud,
@@ -420,6 +467,10 @@ function FloorBlueprint({
         {/* Item Containers */}
         {containers.map((c) => {
           const opened = hud.openedContainerIds.includes(c.id);
+          const needsBreakerFuse =
+            c.id === 'cont_master_dresser' &&
+            !hud.powerRestored &&
+            !hud.inventory.includes('breaker_fuse');
           const lbl = CONTAINER_LABEL_LAYOUT[c.id] ?? {
             dx: 0,
             dy: 1.25,
@@ -427,23 +478,63 @@ function FloorBlueprint({
             text: c.name,
           };
           return (
-            <g key={c.id} transform={`translate(${c.x}, ${c.z})`}>
+            <g
+              key={c.id}
+              data-testid={needsBreakerFuse ? 'breaker-fuse-map-marker' : undefined}
+              transform={`translate(${c.x}, ${c.z})`}
+            >
+              {needsBreakerFuse && (
+                <circle
+                  r="0.94"
+                  fill="#39c8dc"
+                  fillOpacity="0.12"
+                  stroke="#65e8f4"
+                  strokeWidth="0.16"
+                />
+              )}
               <polygon
                 points="0,-0.64 0.64,0 0,0.64 -0.64,0"
-                fill={opened ? '#272c36' : '#d4a64a'}
-                stroke={opened ? '#606878' : '#fff0c2'}
-                strokeWidth="0.12"
+                fill={needsBreakerFuse ? '#17606b' : opened ? '#272c36' : '#d4a64a'}
+                stroke={needsBreakerFuse ? '#9af7ff' : opened ? '#606878' : '#fff0c2'}
+                strokeWidth={needsBreakerFuse ? '0.18' : '0.12'}
               />
+              {needsBreakerFuse && (
+                <text
+                  x="0"
+                  y="0.24"
+                  textAnchor="middle"
+                  fill="#d5fbff"
+                  fontSize="0.48"
+                  fontWeight="700"
+                  fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
+                >
+                  F
+                </text>
+              )}
               <text
                 x={lbl.dx}
                 y={lbl.dy}
                 textAnchor={lbl.anchor}
-                fill={opened ? '#6c7585' : '#f2d999'}
+                fill={needsBreakerFuse ? '#8af0fb' : opened ? '#6c7585' : '#f2d999'}
                 fontSize="0.68"
                 fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
+                fontWeight={needsBreakerFuse ? '700' : '400'}
               >
-                {lbl.text}
+                {needsBreakerFuse ? 'FUSE DRESSER' : lbl.text}
               </text>
+              {needsBreakerFuse && (
+                <text
+                  x="0"
+                  y="-0.92"
+                  textAnchor="middle"
+                  fill="#8af0fb"
+                  fontSize="0.42"
+                  fontWeight="700"
+                  fontFamily="'Rajdhani', 'Bahnschrift', sans-serif"
+                >
+                  FIRST OBJECTIVE
+                </text>
+              )}
             </g>
           );
         })}
@@ -462,6 +553,13 @@ function FloorBlueprint({
 
 export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
   if (!open || hud.phase !== 'playing') return null;
+
+  const nextObjectiveIndex = OBJECTIVE_ROUTE.findIndex((step) => !step.isComplete(hud));
+  const firstObjectiveText = hud.powerRestored
+    ? 'Cellar power is restored. Follow the escape route below to clear the four Front Door locks.'
+    : hud.inventory.includes('breaker_fuse')
+      ? 'Fuse secured: take it downstairs to the Cellar Breaker Panel and press [E].'
+      : 'FIRST OBJECTIVE: Go upstairs to the Master Bedroom and search the glowing blue Dresser marker for the Breaker Fuse.';
 
   return (
     <div
@@ -485,10 +583,22 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
           <button
             type="button"
             onClick={onClose}
-            className="stitch-panel px-3 py-1.5 rounded-md text-xs font-ui uppercase tracking-wider text-[#ece6da] hover:border-[#e2b85e] cursor-pointer"
+            aria-label="Close house map"
+            title="Close Map [Tab]"
+            className="stitch-panel px-3 py-1.5 rounded-md text-xs font-ui uppercase tracking-wider text-[#ece6da] hover:border-[#e2b85e] cursor-pointer whitespace-nowrap"
           >
-            Close Map [Tab]
+            <span className="sm:hidden">Close</span>
+            <span className="hidden sm:inline">Close Map [Tab]</span>
           </button>
+        </div>
+
+        <div
+          role="note"
+          aria-live="polite"
+          className="mb-3 rounded-md border border-[#48b8d0]/50 bg-[#10212a] px-3 py-2 font-ui text-xs text-[#d8e7e9]"
+        >
+          <span className="font-bold uppercase tracking-wider text-[#72e2f0]">Current objective:</span>{' '}
+          {firstObjectiveText}
         </div>
 
         {/* Main levels and the enlarged basement cellar */}
@@ -558,6 +668,56 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
             })}
           </div>
         </div>
+
+        <section className="mt-3 rounded-md border border-[#4c4338]/80 bg-[#10131a] p-3 font-ui">
+          <div className="mb-2">
+            <h3 className="text-xs font-bold uppercase tracking-widest text-[#e5dcc9]">
+              Step-by-step Escape Route
+            </h3>
+            <p className="mt-1 text-[11px] text-[#a99d8a]">
+              Follow the highlighted next step. The four Front Door locks can be cleared in any order once their tools are found.
+            </p>
+          </div>
+          <ol className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
+            {OBJECTIVE_ROUTE.map((step, index) => {
+              const complete = step.isComplete(hud);
+              const readyToEscape = index === OBJECTIVE_ROUTE.length - 1 && complete;
+              const isNext = index === nextObjectiveIndex && !complete;
+              return (
+                <li
+                  key={step.title}
+                  className={`rounded border px-2.5 py-2 ${
+                    readyToEscape
+                      ? 'border-[#62d28b]/70 bg-[#153021]'
+                      : complete
+                        ? 'border-[#416b4c]/60 bg-[#142019]/75'
+                        : isNext
+                          ? 'border-[#d4a64a]/75 bg-[#282112]'
+                          : 'border-[#303645] bg-[#151820]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-[11px] font-bold ${complete ? 'text-[#bfe3c6]' : 'text-[#e5dcc9]'}`}>
+                      {step.title}
+                    </span>
+                    <span className={`shrink-0 text-[9px] font-bold uppercase tracking-wider ${
+                      readyToEscape
+                        ? 'text-[#7be39e]'
+                        : complete
+                          ? 'text-[#7abf88]'
+                          : isNext
+                            ? 'text-[#e2b85e]'
+                            : 'text-[#7d8491]'
+                    }`}>
+                      {readyToEscape ? 'Ready' : complete ? 'Done' : isNext ? 'Next' : 'Up next'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[10px] leading-relaxed text-[#b7ad9e]">{step.detail}</p>
+                </li>
+              );
+            })}
+          </ol>
+        </section>
       </div>
     </div>
   );
