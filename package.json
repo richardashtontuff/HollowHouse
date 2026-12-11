@@ -12,7 +12,7 @@
     "test": "tsx --test src/game/gameLogic.test.ts src/game/OcclusionRaycastIndex.test.ts"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@google/genai": "^3.9.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^6.1.1",

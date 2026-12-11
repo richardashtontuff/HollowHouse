@@ -58,7 +58,7 @@ export function groundHeightAt(x: number, z: number, currentY: number): number {
     }
   }
 
-  if (currentY < -0.9 && x >= 2.2 && x <= 16.0 && z >= -8.8 && z <= 18.2) {
+  if (currentY < -0.9 && x >= -10.8 && x <= 22.8 && z >= -8.8 && z <= 18.2) {
     return FLOOR_B1_Y;
   }
 
@@ -87,10 +87,10 @@ export function groundHeightAt(x: number, z: number, currentY: number): number {
 
 /** True where an upper-floor slab actually exists (the stairwell is a hole). */
 export function isUpperFloorAt(x: number, z: number): boolean {
-  const inWestSlab = x >= -16.2 && x <= 2.0 && z >= -12.2 && z <= 18.2;
-  const inSouthSlab = x > 2.0 && x <= 16.2 && z >= 2.8 && z <= 18.2;
-  const inNorthSlab = x > 2.0 && x <= 16.2 && z >= -12.2 && z <= -8.2;
-  const inEastSlab = x >= 5.6 && x <= 16.2 && z > -8.2 && z < 2.8;
+  const inWestSlab = x >= -24.2 && x <= 2.0 && z >= -16.2 && z <= 18.2;
+  const inSouthSlab = x > 2.0 && x <= 24.2 && z >= 2.8 && z <= 18.2;
+  const inNorthSlab = x > 2.0 && x <= 24.2 && z >= -16.2 && z <= -8.2;
+  const inEastSlab = x >= 5.6 && x <= 24.2 && z > -8.2 && z < 2.8;
   return inWestSlab || inSouthSlab || inNorthSlab || inEastSlab;
 }
 
@@ -365,28 +365,55 @@ export function segmentIntersectsAABB(
   let tMin = 0;
   let tMax = 1;
 
-  const axes: [number, number, number, number][] = [
-    [ax, dx, box.minX, box.maxX],
-    [ay, dy, box.minY, box.maxY],
-    [az, dz, box.minZ, box.maxZ],
-  ];
-  for (let i = 0; i < 3; i++) {
-    const [origin, dir, bMin, bMax] = axes[i];
-    if (Math.abs(dir) < 1e-8) {
-      if (origin < bMin || origin > bMax) return false;
-    } else {
-      let t1 = (bMin - origin) / dir;
-      let t2 = (bMax - origin) / dir;
-      if (t1 > t2) [t1, t2] = [t2, t1];
-      tMin = Math.max(tMin, t1);
-      tMax = Math.min(tMax, t2);
-      if (tMin > tMax) return false;
+  if (Math.abs(dx) < 1e-8) {
+    if (ax < box.minX || ax > box.maxX) return false;
+  } else {
+    let t1 = (box.minX - ax) / dx;
+    let t2 = (box.maxX - ax) / dx;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
     }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
   }
+
+  if (Math.abs(dy) < 1e-8) {
+    if (ay < box.minY || ay > box.maxY) return false;
+  } else {
+    let t1 = (box.minY - ay) / dy;
+    let t2 = (box.maxY - ay) / dy;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
+  if (Math.abs(dz) < 1e-8) {
+    if (az < box.minZ || az > box.maxZ) return false;
+  } else {
+    let t1 = (box.minZ - az) / dz;
+    let t2 = (box.maxZ - az) / dz;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
   return true;
 }
 
-function segmentIntersectsDoor(
+export function segmentIntersectsDoor(
   ax: number,
   ay: number,
   az: number,
@@ -403,24 +430,59 @@ function segmentIntersectsDoor(
   const relX = ax - door.centerX;
   const relZ = az - door.centerZ;
 
-  const origin = [relX * door.axisX + relZ * door.axisZ, ay, relX * perpX + relZ * perpZ];
-  const direction = [dx * door.axisX + dz * door.axisZ, dy, dx * perpX + dz * perpZ];
-  const min = [-door.halfWidth, door.minY, -door.halfThickness];
-  const max = [door.halfWidth, door.maxY, door.halfThickness];
+  const ox = relX * door.axisX + relZ * door.axisZ;
+  const oz = relX * perpX + relZ * perpZ;
+  const rx = dx * door.axisX + dz * door.axisZ;
+  const rz = dx * perpX + dz * perpZ;
+
   let tMin = 0;
   let tMax = 1;
-  for (let i = 0; i < 3; i++) {
-    if (Math.abs(direction[i]) < 1e-8) {
-      if (origin[i] < min[i] || origin[i] > max[i]) return false;
-    } else {
-      let t1 = (min[i] - origin[i]) / direction[i];
-      let t2 = (max[i] - origin[i]) / direction[i];
-      if (t1 > t2) [t1, t2] = [t2, t1];
-      tMin = Math.max(tMin, t1);
-      tMax = Math.min(tMax, t2);
-      if (tMin > tMax) return false;
+
+  if (Math.abs(rx) < 1e-8) {
+    if (ox < -door.halfWidth || ox > door.halfWidth) return false;
+  } else {
+    let t1 = (-door.halfWidth - ox) / rx;
+    let t2 = (door.halfWidth - ox) / rx;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
     }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
   }
+
+  if (Math.abs(dy) < 1e-8) {
+    if (ay < door.minY || ay > door.maxY) return false;
+  } else {
+    let t1 = (door.minY - ay) / dy;
+    let t2 = (door.maxY - ay) / dy;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
+  if (Math.abs(rz) < 1e-8) {
+    if (oz < -door.halfThickness || oz > door.halfThickness) return false;
+  } else {
+    let t1 = (-door.halfThickness - oz) / rz;
+    let t2 = (door.halfThickness - oz) / rz;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+
   return true;
 }
 

@@ -26,6 +26,10 @@ const PRACTICAL_LIGHTS: PracticalLightDef[] = [
   { position: [9.2, -1.96, 9.2], color: 0xffad63, intensity: 1.75, range: 12.0 },
   // Slot 4: Granny's forged-iron Oil Lantern (dynamically synced each frame)
   { position: [-10.2, 1.25, -6.4], color: 0xff9a44, intensity: 1.45, range: 7.5 },
+  // Wing practicals: Conservatory lantern, Belfry amber sconce, Boiler Vault furnace glow
+  { position: [-20.0, 2.8, 10.2], color: 0x9fc2e6, intensity: 1.25, range: 11.0 },
+  { position: [20.0, 7.2, -5.8], color: 0xffc478, intensity: 1.35, range: 12.0 },
+  { position: [19.4, -2.1, 4.5], color: 0xff7038, intensity: 1.65, range: 10.5 },
 ];
 
 const SKYLIGHTS: PracticalLightDef[] = [
@@ -36,25 +40,29 @@ const SKYLIGHTS: PracticalLightDef[] = [
 /** Floor/roof slabs are raycast occluders too, preventing light crossing floors. */
 const RAYCAST_SLABS = [
   // Ground slab pieces mirror the parallel cellar stair opening (x: 2.6..5.2, z: -8.3..2.4).
-  { minX: -16.2, maxX: 2.6, minY: -0.2, maxY: 0.0, minZ: -12.2, maxZ: 18.2 },
-  { minX: 5.2, maxX: 16.2, minY: -0.2, maxY: 0.0, minZ: -12.2, maxZ: 18.2 },
-  { minX: 2.6, maxX: 5.2, minY: -0.2, maxY: 0.0, minZ: -12.2, maxZ: -8.3 },
+  { minX: -24.2, maxX: 2.6, minY: -0.2, maxY: 0.0, minZ: -16.2, maxZ: 18.2 },
+  { minX: 5.2, maxX: 24.2, minY: -0.2, maxY: 0.0, minZ: -16.2, maxZ: 18.2 },
+  { minX: 2.6, maxX: 5.2, minY: -0.2, maxY: 0.0, minZ: -16.2, maxZ: -8.3 },
   { minX: 2.6, maxX: 5.2, minY: -0.2, maxY: 0.0, minZ: 2.4, maxZ: 18.2 },
   // Disjoint upper floor slabs (zero overlap, matching makeUpperSlab and isUpperFloorAt).
-  { minX: -16.2, maxX: 2.0, minY: 4.0, maxY: 4.2, minZ: -12.2, maxZ: 18.2 },
-  { minX: 2.0, maxX: 16.2, minY: 4.0, maxY: 4.2, minZ: 2.8, maxZ: 18.2 },
-  { minX: 2.0, maxX: 16.2, minY: 4.0, maxY: 4.2, minZ: -12.2, maxZ: -8.2 },
-  { minX: 5.6, maxX: 16.2, minY: 4.0, maxY: 4.2, minZ: -8.2, maxZ: 2.8 },
-  { minX: -16.7, maxX: 16.7, minY: 8.3, maxY: 8.6, minZ: -12.7, maxZ: 18.7 },
+  { minX: -24.2, maxX: 2.0, minY: 4.0, maxY: 4.2, minZ: -16.2, maxZ: 18.2 },
+  { minX: 2.0, maxX: 24.2, minY: 4.0, maxY: 4.2, minZ: 2.8, maxZ: 18.2 },
+  { minX: 2.0, maxX: 24.2, minY: 4.0, maxY: 4.2, minZ: -16.2, maxZ: -8.2 },
+  { minX: 5.6, maxX: 24.2, minY: 4.0, maxY: 4.2, minZ: -8.2, maxZ: 2.8 },
+  { minX: -24.7, maxX: 24.7, minY: 8.3, maxY: 8.6, minZ: -16.7, maxZ: 18.7 },
 ];
 
 const RAYCAST_WALLS = [...HOUSE_WALLS, ...HOUSE_OBSTACLES, ...RAYCAST_SLABS];
 
-/** Basement perimeter segments are exterior too, even though they use a cellar-specific id. */
+/** Exterior perimeter segments (including outer basement retaining walls). */
 export const isExteriorRaycastWall = (wall: object) =>
   'id' in wall &&
   typeof wall.id === 'string' &&
-  (wall.id.startsWith('ext_') || wall.id.startsWith('b_cellar_'));
+  (wall.id.startsWith('ext_') ||
+    wall.id === 'b_cellar_n' ||
+    wall.id === 'b_cellar_s' ||
+    wall.id.startsWith('b_crypt_') ||
+    wall.id.startsWith('b_vault_'));
 export const RT_PORTAL_COUNT = HOUSE_WINDOWS.length + SKYLIGHTS.length;
 export const RT_PRACTICAL_COUNT = PRACTICAL_LIGHTS.length;
 export const RT_WALL_COUNT = RAYCAST_WALLS.length;
@@ -119,15 +127,18 @@ function roomBoundsForWindow(win: HouseWindowDef, aMid: number): {
   const upper = win.y0 > 3.9;
   let roomId = 'foyer';
   if (win.wallId === 'ext_north') {
-    roomId = aMid < -5.8 ? (upper ? 'master_bed' : 'parlor') : aMid > 5.8 ? (upper ? 'attic' : 'study') : upper ? 'upper_landing' : 'foyer';
+    if (aMid < -16.0) roomId = upper ? 'nursery_loft' : 'library';
+    else if (aMid > 16.0) roomId = upper ? 'belfry' : 'chapel';
+    else if (upper) roomId = aMid < -5.8 ? 'master_bed' : aMid > 5.8 ? 'attic' : 'upper_landing';
+    else roomId = 'north_cloister';
   } else if (win.wallId === 'ext_west') {
-    roomId = aMid > 3.0 ? (upper ? 'master_bed' : 'guest_bed') : upper ? 'master_bed' : 'parlor';
+    roomId = upper ? 'nursery_loft' : aMid > 3.0 ? 'conservatory' : 'library';
   } else if (win.wallId === 'ext_east') {
-    roomId = upper ? 'attic' : aMid > 3.0 ? 'kitchen' : 'study';
+    roomId = upper ? 'belfry' : aMid > 3.0 ? 'pantry' : 'chapel';
   } else {
     roomId = upper ? 'upper_landing' : 'foyer';
   }
-  const room = HOUSE_ROOMS.find((candidate) => candidate.id === roomId) ?? HOUSE_ROOMS[2];
+  const room = HOUSE_ROOMS.find((candidate) => candidate.id === roomId) ?? HOUSE_ROOMS[5];
   return { minX: room.minX, maxX: room.maxX, minZ: room.minZ, maxZ: room.maxZ };
 }
 
@@ -199,7 +210,7 @@ export const VOLUME_PORTALS: VolumePortalDef[] = [
     range: 10.2,
     intensity: 0.92,
     color: new THREE.Color(0x9dbce8),
-    boundsMin: [-5.75, -11.95],
+    boundsMin: [-5.75, -15.95],
     boundsMax: [5.75, 17.95],
     // The upper skylight intentionally lights the stairwell below as well.
     minY: FLOOR_0_Y - 0.02,
@@ -618,23 +629,59 @@ export class RaycastLighting {
     }
   }
 
-  updateFlicker(timeSeconds: number): void {
+  updateFlicker(timeSeconds: number, proximityThreat = 0, strobeSeed = 0): void {
     const radiance = this.uniforms.uRtPracticalRadiance.value as THREE.Color[];
+    const threat = Math.max(0, Math.min(1, proximityThreat));
     const powerScale = this.powerRestored ? 1.0 : 0.42;
     const cellarScale = this.powerRestored ? 1.18 : 0.18;
-    const foyerPulse = (0.96 + Math.sin(timeSeconds * 6.1) * 0.025 + Math.cos(timeSeconds * 11.4) * 0.015) * powerScale;
-    const upperPulse = (0.97 + Math.sin(timeSeconds * 2.3) * 0.012) * (this.powerRestored ? 1.0 : 0.55);
-    const firePulse = 0.9 + Math.sin(timeSeconds * 7.3) * 0.07 + Math.cos(timeSeconds * 13.1) * 0.04;
-    const cellarPulse = (0.92 + Math.sin(timeSeconds * 4.7) * 0.035 + Math.cos(timeSeconds * 9.3) * 0.02) * cellarScale;
+
+    let threatScale = 1.0;
+    if (threat > 0.08) {
+      const surge =
+        Math.sin(timeSeconds * 27.0 + strobeSeed * 1.9) *
+        Math.cos(timeSeconds * 43.0 - strobeSeed * 0.7);
+      const brownout = threat > 0.52 && surge < -0.46 ? 0.07 : 1.0 - threat * 0.45 * (0.5 + 0.5 * surge);
+      threatScale = Math.max(0.06, Math.min(1.12, brownout));
+    }
+
+    const foyerPulse =
+      (0.96 + Math.sin(timeSeconds * 6.1) * 0.025 + Math.cos(timeSeconds * 11.4) * 0.015) *
+      powerScale *
+      threatScale;
+    const upperPulse =
+      (0.97 + Math.sin(timeSeconds * 2.3) * 0.012) *
+      (this.powerRestored ? 1.0 : 0.55) *
+      (1.0 - threat * 0.35 + (threatScale - 1.0) * 0.75);
+    const firePulse =
+      (0.9 + Math.sin(timeSeconds * 7.3) * 0.07 + Math.cos(timeSeconds * 13.1) * 0.04) *
+      (1.0 - threat * 0.25);
+    const cellarPulse =
+      (0.92 + Math.sin(timeSeconds * 4.7) * 0.035 + Math.cos(timeSeconds * 9.3) * 0.02) *
+      cellarScale *
+      threatScale;
     const lanternPulse =
       (0.88 + Math.sin(timeSeconds * 8.1) * 0.08 + Math.cos(timeSeconds * 14.3) * 0.05) *
-      (this.lanternStunned ? 0.35 : 1.0);
-    radiance[0].copy(this.basePracticalRadiance[0]).multiplyScalar(foyerPulse);
-    radiance[1].copy(this.basePracticalRadiance[1]).multiplyScalar(upperPulse);
-    radiance[2].copy(this.basePracticalRadiance[2]).multiplyScalar(firePulse);
-    radiance[3].copy(this.basePracticalRadiance[3]).multiplyScalar(cellarPulse);
+      (this.lanternStunned ? 0.35 : 1.0 + threat * 0.45);
+    radiance[0].copy(this.basePracticalRadiance[0]).multiplyScalar(Math.max(0.02, foyerPulse));
+    radiance[1].copy(this.basePracticalRadiance[1]).multiplyScalar(Math.max(0.02, upperPulse));
+    radiance[2].copy(this.basePracticalRadiance[2]).multiplyScalar(Math.max(0.05, firePulse));
+    radiance[3].copy(this.basePracticalRadiance[3]).multiplyScalar(Math.max(0.02, cellarPulse));
     if (radiance[4]) {
       radiance[4].copy(this.basePracticalRadiance[4]).multiplyScalar(lanternPulse);
+      if (!this.lanternStunned && threat > 0.15) {
+        radiance[4].r *= 1.0 + threat * 0.35;
+        radiance[4].g *= 1.0 - threat * 0.25;
+        radiance[4].b *= 1.0 - threat * 0.42;
+      }
+    }
+    if (radiance[5]) {
+      radiance[5].copy(this.basePracticalRadiance[5]).multiplyScalar(Math.max(0.04, upperPulse));
+    }
+    if (radiance[6]) {
+      radiance[6].copy(this.basePracticalRadiance[6]).multiplyScalar(Math.max(0.04, foyerPulse));
+    }
+    if (radiance[7]) {
+      radiance[7].copy(this.basePracticalRadiance[7]).multiplyScalar(Math.max(0.08, firePulse * (this.powerRestored ? 1.1 : 0.65)));
     }
   }
 }

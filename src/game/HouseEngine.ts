@@ -10,11 +10,14 @@ import { HorrorAudio } from './audio';
 import { OcclusionRaycastIndex } from './OcclusionRaycastIndex';
 import {
   canThrowItem,
+  computeBonusChallenges,
+  computeProximityThreat,
   getObjectiveHint,
   isGameplayActive,
   shouldDrainFlashlightBattery,
+  shouldTriggerProximityJumpScare,
 } from './gameRules';
-import { clampTouchLookDelta, isSyntheticMouseAfterTouch } from './inputMath';
+import { clampMouseLookDelta, clampTouchLookDelta, isSyntheticMouseAfterTouch } from './inputMath';
 import {
   RAYCAST_FRAGMENT_DECLARATIONS,
   RAYCAST_FRAGMENT_LIGHTING,
@@ -38,6 +41,7 @@ import {
   HOUSE_WINDOWS,
   INITIAL_BATTERY_PICKUPS,
   INITIAL_LOOSE_PICKUPS,
+  INITIAL_RELIC_PICKUPS,
   ITEM_DEFS,
   PLAYER_EYE_CROUCH,
   PLAYER_EYE_STAND,
@@ -61,11 +65,11 @@ import {
   buildChandelier,
   buildContainerRig,
   buildDoorRig,
-  buildGrandfatherClock,
   buildGrannyModel,
   buildHidingSpotRig,
   buildItemMesh,
   buildKitchenStove,
+  buildRelicMesh,
   buildWallSconce,
 } from './models';
 import {
@@ -84,6 +88,8 @@ import {
   HudSnapshot,
   ItemId,
   NoiseEvent,
+  RelicPickupDef,
+  SoundtrackTheme,
 } from './types';
 
 // Zero-GC scratch vectors
@@ -129,11 +135,17 @@ interface ActiveBatteryInstance {
   mesh: THREE.Group;
 }
 
+interface ActiveRelicInstance {
+  def: RelicPickupDef;
+  mesh: THREE.Group;
+}
+
 type InteractTarget =
   | { kind: 'door'; door: DoorRuntime }
   | { kind: 'container'; cont: ContainerRuntime }
   | { kind: 'pickup'; pickup: ActivePickupInstance }
   | { kind: 'battery'; battery: ActiveBatteryInstance }
+  | { kind: 'relic'; relic: ActiveRelicInstance }
   | { kind: 'breaker_box' }
   | { kind: 'trap'; trapId: string }
   | { kind: 'hiding'; spot: BuiltHidingSpot }
@@ -251,6 +263,8 @@ export class HouseEngine {
   private hidingSpots: BuiltHidingSpot[] = [];
   private pickups = new Map<string, ActivePickupInstance>();
   private batteryPickups = new Map<string, ActiveBatteryInstance>();
+  private relicPickups = new Map<string, ActiveRelicInstance>();
+  private collectedRelicIds: string[] = [];
   private breakerBoxRig!: BuiltBreakerBox;
   private cellarBulbMat!: THREE.MeshStandardMaterial;
   private interactables: THREE.Object3D[] = [];
@@ -260,6 +274,7 @@ export class HouseEngine {
     wireCut: false,
     padlockOpened: false,
     deadboltOpened: false,
+    latchOpened: false,
   };
   private thrownDecoys: ThrownDecoy[] = [];
 
@@ -272,15 +287,31 @@ export class HouseEngine {
   // Atmospheric props
   private clockPendulum!: THREE.Group;
 
-  // Feel: hitstop, trauma camera shake, banners
+  // Feel: hitstop, trauma camera shake, jumpscares, flicker, banners
   private hitstopTimer = 0;
   private trauma = 0;
+  private soundtrackTheme: SoundtrackTheme = 'adaptive_jaws';
+  private jumpscareFlash = 0;
+  private lastJumpScareTime = -99;
+  private lastFlickerZapTime = -99;
+  private flickerIntensity = 0;
+  private cameraFovKick = 0;
   private dayBanner: string | null = null;
   private dayBannerTimer = 0;
   private toastText: string | null = null;
   private toastTimer = 0;
   private latestNoise: NoiseEvent | null = null;
   private noiseMeter = 0;
+
+  // Performance dirty flags & raycast stationary cache
+  private doorsDirty = true;
+  private particlesDirty = false;
+  private contextLost = false;
+  private lastRaycastCamPos = new THREE.Vector3(NaN, NaN, NaN);
+  private lastRaycastCamQuat = new THREE.Quaternion();
+  private lastRaycastInteractCount = -1;
+  private lastRaycastHidden: string | null = null;
+  private lastRaycastTrapped = false;
 
   // Pooled particles (Zero GC)
   private particleMesh!: THREE.InstancedMesh;
@@ -300,6 +331,7 @@ export class HouseEngine {
   private virtualForward = 0;
   private virtualSprint = false;
   private pointerLocked = false;
+  private pointerLockDropEvents = 0;
   private raycaster = new THREE.Raycaster();
   private currentPromptTarget: InteractTarget | null = null;
   private promptText: string | null = null;
@@ -358,6 +390,7 @@ export class HouseEngine {
           this.emitHud();
         }
       }
+      this.doorsDirty = true;
       this.volumetricPass?.invalidateShadows();
     } else {
       this.setPhase('title');
@@ -2022,12 +2055,7 @@ export class HouseEngine {
     fpGroup.add(fpBack, fpHearth, fpMantle, embers);
     this.scene.add(fpGroup);
 
-    // Grandfather Clock, Velvet Armchair, Settee & Bookshelves matching HOUSE_OBSTACLES
-    const clock = buildGrandfatherClock(this.textures);
-    clock.group.position.set(-8.05, 0, -11.35);
-    this.clockPendulum = clock.pendulum;
-    this.clockPendulum.userData.flashlightOcclusionDynamic = true;
-    this.scene.add(clock.group);
+    // Velvet Armchair, Settee & Bookshelves matching HOUSE_OBSTACLES (Grandfather Clock is built as cont_grandfather_clock)
 
     const armchair = buildArmchair(this.textures);
     armchair.position.set(-12.75, 0, -4.35);
@@ -2124,7 +2152,6 @@ export class HouseEngine {
     };
     addConsoleTable(3.4, 0, 16.75, 1.95, 0.88);
     addConsoleTable(-9.1, FLOOR_1_Y, -9.9, 1.95, 0.88);
-    addConsoleTable(14.0, FLOOR_1_Y, 6.0, 2.0, 2.75);
 
     // Beeswax Candle Clusters on Tables & Parlor Mantle
     const candleClusterSpots: [number, number, number][] = [
@@ -2167,11 +2194,15 @@ export class HouseEngine {
     }
     this.lightingDoorStates = this.doors.map((door) => door.collision);
 
-    // Containers (Drawers, Cabinets, Safe, Vent, Crate)
+    // Containers (Drawers, Cabinets, Safe, Vent, Crate, Display Case, Grandfather Clock)
     for (let i = 0; i < HOUSE_CONTAINERS.length; i++) {
       const def = HOUSE_CONTAINERS[i];
       const built = buildContainerRig(def, this.textures);
       built.root.userData.flashlightOcclusionDynamic = true;
+      if (built.pendulum) {
+        this.clockPendulum = built.pendulum;
+        this.clockPendulum.userData.flashlightOcclusionDynamic = true;
+      }
       this.scene.add(built.root);
       const runtime: ContainerRuntime = {
         built,
@@ -2352,6 +2383,7 @@ export class HouseEngine {
   }
 
   private spawnParticleBurst(x: number, y: number, z: number, count: number): void {
+    this.particlesDirty = true;
     for (let i = 0; i < count; i++) {
       const idx = (this.particleCursor++) % this.particles.length;
       const p = this.particles[idx];
@@ -2414,6 +2446,16 @@ export class HouseEngine {
     }
     this.batteryPickups.clear();
 
+    for (const rp of this.relicPickups.values()) {
+      rp.mesh.traverse((child) => {
+        const idx = this.interactables.indexOf(child);
+        if (idx !== -1) this.interactables.splice(idx, 1);
+        this.interactLookup.delete(child);
+      });
+      rp.mesh.parent?.remove(rp.mesh);
+    }
+    this.relicPickups.clear();
+
     for (const d of this.thrownDecoys) {
       this.scene.remove(d.mesh);
     }
@@ -2440,6 +2482,14 @@ export class HouseEngine {
     this.outcome = 'none';
     this.battery = 100;
     this.powerRestored = false;
+    this.collectedRelicIds = [];
+    this.jumpscareFlash = 0;
+    this.lastJumpScareTime = -99;
+    this.lastFlickerZapTime = -99;
+    this.flickerIntensity = 0;
+    this.cameraFovKick = 0;
+    this.doorsDirty = true;
+    this.lastRaycastInteractCount = -1;
     this.inventory = [null, null, null, null];
     this.activeSlot = 0;
     this.refreshViewmodel();
@@ -2460,6 +2510,7 @@ export class HouseEngine {
       wireCut: false,
       padlockOpened: false,
       deadboltOpened: false,
+      latchOpened: false,
     };
 
     // Reset doors
@@ -2474,6 +2525,7 @@ export class HouseEngine {
         dr.built.escapeVisuals.wireGroup.visible = true;
         dr.built.escapeVisuals.padlockGroup.visible = true;
         dr.built.escapeVisuals.deadboltGroup.visible = true;
+        dr.built.escapeVisuals.latchGroup.visible = true;
       }
     }
 
@@ -2485,10 +2537,11 @@ export class HouseEngine {
       cr.openAmount = 0;
       cr.itemInside = cr.built.def.initialItem;
       cr.pickupUid = null;
+      const k = cr.built.def.kind;
       cr.built.openPivot.position.set(
-        cr.built.def.kind === 'safe' ? -0.46 : 0,
-        cr.built.def.kind === 'safe' ? 0.66 : cr.built.def.kind === 'crate' ? 0.68 : 0,
-        cr.built.def.kind === 'safe' ? 0.49 : cr.built.def.kind === 'crate' ? -0.41 : 0,
+        k === 'safe' ? -0.46 : k === 'clock' ? -0.27 : 0,
+        k === 'safe' ? 0.66 : k === 'crate' ? 0.68 : k === 'display' ? 1.02 : k === 'clock' ? 1.16 : 0,
+        k === 'safe' ? 0.49 : k === 'crate' ? -0.41 : k === 'display' ? -0.5 : k === 'clock' ? 0.3 : 0,
       );
       cr.built.openPivot.rotation.set(0, 0, 0);
       cr.built.openPivot.visible = true;
@@ -2511,6 +2564,22 @@ export class HouseEngine {
         if ((child as THREE.Mesh).isMesh) {
           this.interactables.push(child);
           this.interactLookup.set(child, { kind: 'battery', battery: inst });
+        }
+      });
+    }
+
+    // Spawn optional Whispering Relics
+    for (const rp of INITIAL_RELIC_PICKUPS) {
+      const mesh = buildRelicMesh(rp.id, this.textures);
+      this.applyRaycastLightingToObject(mesh);
+      mesh.position.set(rp.x, rp.y, rp.z);
+      this.scene.add(mesh);
+      const inst: ActiveRelicInstance = { def: rp, mesh };
+      this.relicPickups.set(rp.id, inst);
+      mesh.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          this.interactables.push(child);
+          this.interactLookup.set(child, { kind: 'relic', relic: inst });
         }
       });
     }
@@ -2581,6 +2650,31 @@ export class HouseEngine {
     const muted = this.audio.toggleMute();
     this.emitHud();
     return muted;
+  }
+
+  public setSoundtrackTheme(theme: SoundtrackTheme): void {
+    this.soundtrackTheme = theme;
+    this.audio.setSoundtrackTheme(theme);
+    this.emitHud();
+  }
+
+  public previewSoundtrack(theme: SoundtrackTheme): void {
+    this.audio.unlock();
+    this.soundtrackTheme = theme;
+    this.audio.startStudioPreview(theme);
+    this.emitHud();
+  }
+
+  public stopSoundtrackPreview(): void {
+    this.audio.stopStudioPreview();
+  }
+
+  public isSoundtrackPreviewPlaying(): boolean {
+    return this.audio.isStudioPreviewPlaying();
+  }
+
+  public renderSoundtrackWav(theme: SoundtrackTheme): Promise<Blob> {
+    return this.audio.renderSoundtrackPreviewWav(theme);
   }
 
   public selectSlot(idx: number): void {
@@ -2705,10 +2799,23 @@ export class HouseEngine {
     window.addEventListener('pointercancel', this.onCanvasPointerUp);
     canvas.addEventListener('wheel', this.onWheel, { passive: true });
     canvas.addEventListener('contextmenu', this.onContextMenu);
+    canvas.addEventListener('webglcontextlost', this.onWebGlContextLost);
+    canvas.addEventListener('webglcontextrestored', this.onWebGlContextRestored);
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(this.container);
   }
+
+  private onWebGlContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+  };
+
+  private onWebGlContextRestored = (): void => {
+    this.contextLost = false;
+    this.doorsDirty = true;
+    this.volumetricPass?.invalidateShadows();
+  };
 
   private onContextMenu = (e: Event): void => {
     e.preventDefault();
@@ -2725,12 +2832,15 @@ export class HouseEngine {
 
   private onPointerLockChange = (): void => {
     this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+    this.draggingLook = false;
+    this.pointerLockDropEvents = 2;
     this.emitHud();
   };
 
   private onMouseDown = (e: MouseEvent): void => {
     if (
       this.phase !== 'playing' ||
+      this.mapOpen ||
       this.touchLookId !== null ||
       isSyntheticMouseAfterTouch(performance.now(), this.lastTouchEventMs)
     ) {
@@ -2741,33 +2851,48 @@ export class HouseEngine {
       this.throwHeldItem();
       return;
     }
-    this.draggingLook = true;
     this.lastPointerX = e.clientX;
     this.lastPointerY = e.clientY;
-    if (!this.pointerLocked && !this.isSoftwareGl) {
-      this.renderer.domElement.requestPointerLock?.();
+    if (!this.pointerLocked && !this.isSoftwareGl && this.renderer.domElement.requestPointerLock) {
+      this.draggingLook = false;
+      this.pointerLockDropEvents = 2;
+      this.renderer.domElement.requestPointerLock();
+    } else if (!this.pointerLocked) {
+      this.draggingLook = true;
     }
   };
 
   private onMouseMove = (e: MouseEvent): void => {
     if (
       this.phase !== 'playing' ||
+      this.mapOpen ||
       this.touchLookId !== null ||
       isSyntheticMouseAfterTouch(performance.now(), this.lastTouchEventMs)
     ) {
       return;
     }
-    const sens = 0.0024;
     if (this.pointerLocked) {
-      this.yaw -= e.movementX * sens;
-      this.pitch = THREE.MathUtils.clamp(this.pitch - e.movementY * sens, -1.2, 1.2);
+      if (this.pointerLockDropEvents > 0) {
+        this.pointerLockDropEvents -= 1;
+        return;
+      }
+      const { dYaw, dPitch, dropped } = clampMouseLookDelta(e.movementX, e.movementY, 0.0024);
+      if (dropped) return;
+      this.yaw += dYaw;
+      this.pitch = THREE.MathUtils.clamp(this.pitch + dPitch, -1.2, 1.2);
     } else if (this.draggingLook) {
+      if ((e.buttons & 1) === 0) {
+        this.draggingLook = false;
+        return;
+      }
       const dx = e.clientX - this.lastPointerX;
       const dy = e.clientY - this.lastPointerY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
-      this.yaw -= dx * 0.004;
-      this.pitch = THREE.MathUtils.clamp(this.pitch - dy * 0.0035, -1.2, 1.2);
+      const { dYaw, dPitch, dropped } = clampMouseLookDelta(dx, dy, 0.0038, 260, 85);
+      if (dropped) return;
+      this.yaw += dYaw;
+      this.pitch = THREE.MathUtils.clamp(this.pitch + dPitch, -1.2, 1.2);
     }
   };
 
@@ -2998,9 +3123,32 @@ export class HouseEngine {
       });
       b.mesh.parent?.remove(b.mesh);
       this.batteryPickups.delete(b.def.id);
+      this.lastRaycastInteractCount = -1;
       this.battery = Math.min(100, this.battery + 55);
       this.audio.playBatteryPickup();
       this.showToast(`Flashlight Battery recharged (${Math.round(this.battery)}%)`);
+      this.emitHud();
+      return;
+    }
+
+    if (target.kind === 'relic') {
+      const r = target.relic;
+      r.mesh.traverse((child) => {
+        const idx = this.interactables.indexOf(child);
+        if (idx !== -1) this.interactables.splice(idx, 1);
+        this.interactLookup.delete(child);
+      });
+      r.mesh.parent?.remove(r.mesh);
+      this.relicPickups.delete(r.def.id);
+      if (!this.collectedRelicIds.includes(r.def.id)) {
+        this.collectedRelicIds.push(r.def.id);
+      }
+      this.lastRaycastInteractCount = -1;
+      this.audio.playRelicPickup();
+      this.spawnParticleBurst(r.def.x, r.def.y + 0.16, r.def.z, 18);
+      this.showToast(
+        `Collected Whispering Relic: ${r.def.name} (${this.collectedRelicIds.length}/${INITIAL_RELIC_PICKUPS.length})`,
+      );
       this.emitHud();
       return;
     }
@@ -3050,6 +3198,7 @@ export class HouseEngine {
             this.interactLookup.delete(child);
           });
         }
+        this.lastRaycastInteractCount = -1;
         this.audio.playTrapDisarm();
         this.showToast('Disarmed Bear Trap!');
         this.emitHud();
@@ -3071,6 +3220,7 @@ export class HouseEngine {
       });
       p.mesh.parent?.remove(p.mesh);
       this.pickups.delete(p.uid);
+      this.lastRaycastInteractCount = -1;
       if (p.containerId) {
         const cont = this.containers.find((c) => c.built.def.id === p.containerId);
         if (cont) cont.itemInside = null;
@@ -3115,7 +3265,11 @@ export class HouseEngine {
           this.showToast(def.requiresHint ?? 'Locked');
           return;
         }
-        this.audio.playUnlock(def.kind === 'safe' ? 'safe' : 'padlock');
+        if (def.kind === 'clock') {
+          this.audio.playClockChime();
+        } else {
+          this.audio.playUnlock(def.kind === 'safe' ? 'safe' : 'padlock');
+        }
         this.emitNoise(def.x, def.y, def.z, 13, `Unlocked ${def.name}`);
       } else {
         this.audio.playDoorCreak(true);
@@ -3123,6 +3277,7 @@ export class HouseEngine {
       }
 
       cont.opened = true;
+      this.lastRaycastInteractCount = -1;
       if (cont.itemInside) {
         const uid = `cont_item_${def.id}`;
         cont.pickupUid = uid;
@@ -3144,12 +3299,13 @@ export class HouseEngine {
       const dr = target.door;
       const def = dr.collision.def;
 
-      // Special Front Escape Door with 4 locks + Cellar Power
+      // Special Front Escape Door with 5 locks + Cellar Power
       if (def.id === 'door_escape') {
         const nextLock = this.tryUnlockEscapeDoor();
         if (nextLock === 'unlocked_all') {
           dr.collision.locked = false;
           dr.targetOpen = 1;
+          this.doorsDirty = true;
           this.triggerVictory();
         }
         return;
@@ -3169,12 +3325,16 @@ export class HouseEngine {
         this.spawnParticleBurst(def.hingeX, doorBaseY + 1.2, def.hingeZ, 14);
         this.emitNoise(def.hingeX, doorBaseY, def.hingeZ, 14, `Unlocked ${def.name}`);
         dr.targetOpen = 1;
+        this.doorsDirty = true;
+        this.lastRaycastInteractCount = -1;
         this.showToast(`Unlocked ${def.name}! New area accessible.`);
         this.emitHud();
         return;
       }
 
       dr.targetOpen = dr.targetOpen > 0.5 ? 0 : 1;
+      this.doorsDirty = true;
+      this.lastRaycastInteractCount = -1;
       const doorBaseY = def.floor === 1 ? FLOOR_1_Y : def.floor === -1 ? FLOOR_B1_Y : 0;
       this.audio.playDoorCreak(dr.targetOpen > 0.5);
       this.emitNoise(def.hingeX, doorBaseY, def.hingeZ, 7, `${def.name}`);
@@ -3194,6 +3354,7 @@ export class HouseEngine {
       this.audio.playUnlock('crowbar');
       this.spawnParticleBurst(0, 1.45, 17.8, 20);
       this.emitNoise(0, 0, 17.8, 17, 'Pried barricade planks');
+      this.lastRaycastInteractCount = -1;
       this.showToast('Pried Wooden Planks off Front Door!');
       this.emitHud();
       return 'step_unlocked';
@@ -3205,6 +3366,7 @@ export class HouseEngine {
       this.audio.playUnlock('wire');
       this.spawnParticleBurst(0.45, 1.9, 17.8, 16);
       this.emitNoise(0, 0, 17.8, 14, 'Cut alarm wire');
+      this.lastRaycastInteractCount = -1;
       this.showToast('Cut Electric Alarm Wire!');
       this.emitHud();
       return 'step_unlocked';
@@ -3215,6 +3377,7 @@ export class HouseEngine {
       if (visuals) visuals.padlockGroup.visible = false;
       this.audio.playUnlock('padlock');
       this.spawnParticleBurst(0.65, 1.35, 17.8, 10);
+      this.lastRaycastInteractCount = -1;
       this.showToast('Unlocked Heavy Padlock!');
       this.emitHud();
       return 'step_unlocked';
@@ -3225,7 +3388,19 @@ export class HouseEngine {
       if (visuals) visuals.deadboltGroup.visible = false;
       this.audio.playUnlock('safe');
       this.spawnParticleBurst(0.65, 0.85, 17.8, 14);
+      this.lastRaycastInteractCount = -1;
       this.showToast('Unlocked Master Deadbolt!');
+      this.emitHud();
+      return 'step_unlocked';
+    }
+    if (!locks.latchOpened && this.hasItemInInventory('latch_key') !== -1) {
+      locks.latchOpened = true;
+      this.consumeItem('latch_key');
+      if (visuals) visuals.latchGroup.visible = false;
+      this.audio.playUnlock('padlock');
+      this.spawnParticleBurst(-0.5, 1.15, 17.8, 16);
+      this.lastRaycastInteractCount = -1;
+      this.showToast('Unlatched Front Door Sanctum Latch!');
       this.emitHud();
       return 'step_unlocked';
     }
@@ -3234,7 +3409,8 @@ export class HouseEngine {
       locks.planksRemoved &&
       locks.wireCut &&
       locks.padlockOpened &&
-      locks.deadboltOpened
+      locks.deadboltOpened &&
+      locks.latchOpened
     ) {
       if (!this.powerRestored) {
         this.audio.playUnlock('locked');
@@ -3250,6 +3426,7 @@ export class HouseEngine {
     if (!locks.wireCut) missing.push('Wire Cutters');
     if (!locks.padlockOpened) missing.push('Padlock Key');
     if (!locks.deadboltOpened) missing.push('Master Key');
+    if (!locks.latchOpened) missing.push('Sanctum Latch Key');
     if (!this.powerRestored) missing.push('Cellar Power');
     this.showToast(`Front Door needs: ${missing.join(', ')}`);
     return 'missing';
@@ -3329,6 +3506,10 @@ export class HouseEngine {
 
   private tick(): void {
     if (this.disposed) return;
+    if (this.contextLost) {
+      this.scheduleNextFrame();
+      return;
+    }
     const now = performance.now();
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
@@ -3351,6 +3532,15 @@ export class HouseEngine {
       }
     }
 
+    const grannyDist =
+      Math.hypot(this.grannyAI.x - this.px, this.grannyAI.z - this.pz) +
+      Math.abs(this.grannyAI.y - this.py) * 1.45;
+    const proximityThreat =
+      this.phase === 'playing'
+        ? computeProximityThreat(grannyDist, this.grannyAI.behavior)
+        : 0;
+    this.flickerIntensity = proximityThreat;
+
     this.shaderTimeUniform.value = now / 1000;
     this.updateFlashlightRay(dt);
     this.updateParticles(dt);
@@ -3363,8 +3553,17 @@ export class HouseEngine {
       _vec3.z,
       this.grannyAI.behavior === 'stunned',
     );
-    this.raycastLighting.updateDoors(this.lightingDoorStates);
-    this.raycastLighting.updateFlicker(now / 1000);
+    if (this.doorsDirty) {
+      this.raycastLighting.updateDoors(this.lightingDoorStates);
+      this.doorsDirty = false;
+    }
+    this.raycastLighting.updateFlicker(
+      now / 1000,
+      proximityThreat,
+      Math.floor(now * 0.017),
+    );
+    this.audio.updateMusic(proximityThreat, this.grannyAI.behavior, this.phase);
+
     this.volumetricPass?.setTime(now / 1000);
     this.volumetricPass?.setFlashlight(
       this.flashUniforms.uFlashPos.value,
@@ -3390,6 +3589,8 @@ export class HouseEngine {
 
   private updateTimersAndEffects(dt: number): void {
     this.trauma = Math.max(0, this.trauma - dt * 1.8);
+    this.jumpscareFlash = Math.max(0, this.jumpscareFlash - dt * 2.2);
+    this.cameraFovKick = Math.max(0, this.cameraFovKick - dt * 18.0);
     this.noiseMeter = Math.max(0, this.noiseMeter - dt * 0.45);
     if (this.dayBannerTimer > 0) {
       this.dayBannerTimer -= dt;
@@ -3515,7 +3716,6 @@ export class HouseEngine {
       const vx = (-sinY * nf + cosY * ns) * moveSpeed;
       const vz = (-cosY * nf - sinY * ns) * moveSpeed;
 
-      const doorStates = this.doors.map((d) => d.collision);
       const resolved = moveCircleWithCollisions(
         this.px,
         this.pz,
@@ -3524,7 +3724,7 @@ export class HouseEngine {
         this.py,
         PLAYER_RADIUS,
         HOUSE_COLLIDERS,
-        doorStates,
+        this.lightingDoorStates,
       );
 
       const moved = Math.hypot(resolved.x - this.px, resolved.z - this.pz);
@@ -3613,15 +3813,32 @@ export class HouseEngine {
     this.camera.rotation.y = this.yaw + shakeX * 0.4;
     this.camera.rotation.x = this.pitch + shakeY * 0.4;
     this.camera.rotation.z = shakeX * 0.5;
+    const targetFov = 68 + this.cameraFovKick;
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov = targetFov;
+      this.camera.updateProjectionMatrix();
+    }
     if (!this.flashlightOn) {
       this.flashlight.intensity = 0;
     } else if (this.battery <= 0.1) {
       this.flashlight.intensity = 2.1;
-    } else if (this.battery < 18) {
-      const flicker = Math.sin(this.elapsed * 31) * Math.cos(this.elapsed * 19) > -0.45 ? 1 : 0.32;
-      this.flashlight.intensity = 11.5 * flicker;
     } else {
-      this.flashlight.intensity = 11.5;
+      let flashMul = 1.0;
+      if (this.battery < 18) {
+        flashMul = Math.sin(this.elapsed * 31) * Math.cos(this.elapsed * 19) > -0.45 ? 1 : 0.32;
+      }
+      if (this.phase === 'playing' && this.flickerIntensity > 0.35) {
+        const wave = Math.sin(this.elapsed * 37.3) * Math.cos(this.elapsed * 23.7);
+        const strobeThresh = -0.78 + this.flickerIntensity * 0.68;
+        if (wave < strobeThresh) {
+          flashMul *= Math.max(0.08, 1.0 - this.flickerIntensity * 0.92);
+          if (this.flickerIntensity > 0.52 && this.elapsed - this.lastFlickerZapTime >= 2.4) {
+            this.lastFlickerZapTime = this.elapsed;
+            this.audio.playLightFlickerZap();
+          }
+        }
+      }
+      this.flashlight.intensity = 11.5 * flashMul;
     }
   }
 
@@ -3636,6 +3853,7 @@ export class HouseEngine {
         dt,
       );
       if (Math.abs(dr.collision.openAmount - previousOpenAmount) > 0.0005) {
+        this.doorsDirty = true;
         this.volumetricPass?.invalidateShadows();
       }
       dr.built.pivot.rotation.y =
@@ -3649,10 +3867,12 @@ export class HouseEngine {
       const kind = cr.built.def.kind;
       if (kind === 'drawer' || kind === 'cabinet') {
         cr.built.openPivot.position.z = cr.openAmount * 0.46;
-      } else if (kind === 'safe') {
+      } else if (kind === 'safe' || kind === 'clock') {
         cr.built.openPivot.rotation.y = -cr.openAmount * 1.75;
       } else if (kind === 'crate') {
         cr.built.openPivot.rotation.x = -cr.openAmount * 1.45;
+      } else if (kind === 'display') {
+        cr.built.openPivot.rotation.x = -cr.openAmount * 1.15;
       } else if (kind === 'vent') {
         cr.built.openPivot.position.y = -cr.openAmount * 0.48;
         cr.built.openPivot.rotation.x = cr.openAmount * 0.85;
@@ -3674,7 +3894,7 @@ export class HouseEngine {
         d.y,
         0.08,
         HOUSE_COLLIDERS,
-        this.doors.map((door) => door.collision),
+        this.lightingDoorStates,
       );
       d.x = swept.x;
       d.z = swept.z;
@@ -3724,7 +3944,7 @@ export class HouseEngine {
   }
 
   private updateGranny(dt: number): void {
-    const doorStates = this.doors.map((d) => d.collision);
+    const prevSpotted = this.grannyAI.spottedPlayer;
     const res = stepGrannyAI(this.grannyAI, {
       dt,
       elapsed: this.elapsed,
@@ -3735,16 +3955,25 @@ export class HouseEngine {
       playerCrouching: this.crouching,
       playerHidden: Boolean(this.hidingSpot),
       playerFlashlightOn: this.flashlightOn,
-      doors: doorStates,
+      doors: this.lightingDoorStates,
       latestNoise: this.latestNoise,
       traps: this.bearTraps,
     });
 
     if (res.openedDoorId) {
       const dr = this.doors.find((d) => d.collision.def.id === res.openedDoorId);
-      if (dr && dr.targetOpen < 0.5) {
+      if (dr && dr.targetOpen < 0.9) {
         dr.targetOpen = 1;
+        this.doorsDirty = true;
         this.audio.playDoorCreak(true);
+      }
+    }
+    if (res.closedDoorId) {
+      const dr = this.doors.find((d) => d.collision.def.id === res.closedDoorId);
+      if (dr && dr.targetOpen > 0.5) {
+        dr.targetOpen = 0;
+        this.doorsDirty = true;
+        this.audio.playDoorCreak(false);
       }
     }
 
@@ -3777,6 +4006,25 @@ export class HouseEngine {
       Math.abs(this.grannyAI.y - this.py) * 1.5;
     if (this.grannyAI.behavior !== 'stunned') {
       this.audio.updateHeartbeat(dist, this.elapsed);
+    }
+
+    if (
+      shouldTriggerProximityJumpScare({
+        elapsed: this.elapsed,
+        lastScareTime: this.lastJumpScareTime,
+        distance: dist,
+        behavior: this.grannyAI.behavior,
+        playerHidden: Boolean(this.hidingSpot),
+        spottedNow: this.grannyAI.spottedPlayer,
+        prevSpotted,
+      })
+    ) {
+      this.lastJumpScareTime = this.elapsed;
+      this.jumpscareFlash = 1.0;
+      this.trauma = Math.min(1, this.trauma + 0.65);
+      this.cameraFovKick = 8.5;
+      const variant: 0 | 1 | 2 = res.eventCue === 'spotted' ? 2 : dist < 4.5 ? 1 : 0;
+      this.audio.playJumpScare(variant);
     }
 
     this.syncGrannyTransform(dt);
@@ -3850,8 +4098,25 @@ export class HouseEngine {
       this.promptSubtext = this.hidingSpot.def.kind === 'bed'
         ? 'WASD peek · Mouse look · Wait silently until footsteps fade'
         : 'Mouse look · Wait silently until footsteps fade';
+      this.lastRaycastHidden = this.hidingSpot.def.id;
       return;
     }
+
+    const trappedNow = this.trappedTimer > 0;
+    const movedOrTurned =
+      this.camera.position.distanceToSquared(this.lastRaycastCamPos) > 1e-6 ||
+      Math.abs(this.camera.quaternion.dot(this.lastRaycastCamQuat)) < 0.999998 ||
+      this.interactables.length !== this.lastRaycastInteractCount ||
+      this.lastRaycastHidden !== null ||
+      this.lastRaycastTrapped !== trappedNow;
+
+    if (!movedOrTurned) return;
+
+    this.lastRaycastCamPos.copy(this.camera.position);
+    this.lastRaycastCamQuat.copy(this.camera.quaternion);
+    this.lastRaycastInteractCount = this.interactables.length;
+    this.lastRaycastHidden = null;
+    this.lastRaycastTrapped = trappedNow;
 
     this.raycaster.setFromCamera({ x: 0, y: 0 } as THREE.Vector2, this.camera);
     this.raycaster.far = 3.2;
@@ -3888,6 +4153,9 @@ export class HouseEngine {
     if (target.kind === 'battery') {
       this.promptText = '[E] Take Battery Cell';
       this.promptSubtext = 'Recharges flashlight battery by +55%';
+    } else if (target.kind === 'relic') {
+      this.promptText = `[E] Collect Relic: ${target.relic.def.name}`;
+      this.promptSubtext = 'Optional Whispering Relic — boosts end-of-run mastery rank';
     } else if (target.kind === 'breaker_box') {
       if (this.powerRestored) {
         this.promptText = 'Main Breaker Panel (Power Online)';
@@ -3935,16 +4203,18 @@ export class HouseEngine {
           Number(this.escapeLocks.planksRemoved) +
           Number(this.escapeLocks.wireCut) +
           Number(this.escapeLocks.padlockOpened) +
-          Number(this.escapeLocks.deadboltOpened);
+          Number(this.escapeLocks.deadboltOpened) +
+          Number(this.escapeLocks.latchOpened);
         this.promptText =
-          count === 4 && this.powerRestored
+          count === 5 && this.powerRestored
             ? '[E] Open Front Door & Escape!'
-            : `[E] Front Escape Door (${count}/4 Locks)`;
+            : `[E] Front Escape Door (${count}/5 Locks)`;
         const needed: string[] = [];
         if (!this.escapeLocks.planksRemoved) needed.push('Crowbar');
         if (!this.escapeLocks.wireCut) needed.push('Wire Cutters');
         if (!this.escapeLocks.padlockOpened) needed.push('Padlock Key');
         if (!this.escapeLocks.deadboltOpened) needed.push('Master Key');
+        if (!this.escapeLocks.latchOpened) needed.push('Sanctum Latch Key');
         if (!this.powerRestored) needed.push('Cellar Power');
         this.promptSubtext =
           needed.length > 0 ? `Remaining: ${needed.join(' · ')}` : 'All locks & power cleared!';
@@ -4042,6 +4312,8 @@ export class HouseEngine {
   }
 
   private updateParticles(dt: number): void {
+    if (!this.particlesDirty) return;
+    let anyActive = false;
     for (let i = 0; i < this.particles.length; i++) {
       const p = this.particles[i];
       if (!p.active) {
@@ -4051,6 +4323,7 @@ export class HouseEngine {
         continue;
       }
 
+      anyActive = true;
       p.life += dt;
       p.vy -= 9.5 * dt;
       p.x += p.vx * dt;
@@ -4065,11 +4338,15 @@ export class HouseEngine {
       this.particleMesh.setMatrixAt(i, _mat4);
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
+    this.particlesDirty = anyActive;
   }
 
   private updateAmbientProps(timeSec: number): void {
     if (this.clockPendulum) {
       this.clockPendulum.rotation.z = Math.sin(timeSec * 2.2) * 0.16;
+    }
+    for (const relic of this.relicPickups.values()) {
+      relic.mesh.rotation.y = timeSec * 0.85;
     }
   }
 
@@ -4132,6 +4409,9 @@ export class HouseEngine {
       timesSpotted: this.timesSpotted,
       pointerLocked: this.pointerLocked,
       muted: this.audio.isMuted(),
+      soundtrackTheme: this.soundtrackTheme,
+      jumpscareFlash: Number(this.jumpscareFlash.toFixed(2)),
+      flickerIntensity: Number(this.flickerIntensity.toFixed(2)),
       bestTimeSeconds: this.bestTimeSeconds,
       playerX: Number(this.px.toFixed(2)),
       playerZ: Number(this.pz.toFixed(2)),
@@ -4139,6 +4419,12 @@ export class HouseEngine {
       roomName: getRoomAtPosition(this.px, this.py, this.pz).name,
       openedContainerIds: this.containers.filter((c) => c.opened).map((c) => c.built.def.id),
       unlockedDoorIds: this.doors.filter((d) => !d.collision.locked).map((d) => d.collision.def.id),
+      bonusChallenges: computeBonusChallenges(
+        this.collectedRelicIds,
+        this.timesSpotted,
+        Math.round(this.elapsed),
+        this.day,
+      ),
     });
   }
 
@@ -4179,6 +4465,8 @@ export class HouseEngine {
     window.removeEventListener('pointercancel', this.onCanvasPointerUp);
     canvas.removeEventListener('wheel', this.onWheel);
     canvas.removeEventListener('contextmenu', this.onContextMenu);
+    canvas.removeEventListener('webglcontextlost', this.onWebGlContextLost);
+    canvas.removeEventListener('webglcontextrestored', this.onWebGlContextRestored);
 
     this.audio.dispose();
     this.volumetricPass?.dispose();

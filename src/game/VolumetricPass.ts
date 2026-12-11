@@ -169,7 +169,7 @@ void main() {
       float inRoom = roomMask(samplePosition, uPortalBoundsMin[portalIndex], uPortalBoundsMax[portalIndex]);
       if (inRoom < 0.002) continue;
 
-      vec3 lightDirection = normalize(uPortalLightDirection[portalIndex]);
+      vec3 lightDirection = uPortalLightDirection[portalIndex];
       float incidence = dot(lightDirection, normal);
       vec3 windowHit = samplePosition - lightDirection * (planeDistance / min(incidence, -0.2));
       vec3 relative = windowHit - center;
@@ -185,11 +185,13 @@ void main() {
         smoothstep(0.022, 0.065, abs(v + halfV / 3.0))
       );
       float mullions = smoothstep(0.026, 0.075, abs(u)) * rowGap;
+      float rectMul = rectangle * mullions;
+      if (rectMul < 0.002) continue;
       float nearFade = smoothstep(0.02, 0.24, -planeDistance);
       float farFade = 1.0 - smoothstep(uPortalParams[portalIndex].z * 0.58, uPortalParams[portalIndex].z, -planeDistance);
       float phase = portalPhase(rayDirection, lightDirection);
       float visibility = portalShadowVisibility(samplePosition, portalIndex);
-      float energy = rectangle * mullions * inRoom * nearFade * farFade * phase
+      float energy = rectMul * inRoom * nearFade * farFade * phase
         * uPortalParams[portalIndex].w * visibility;
       stepScattering += uPortalColor[portalIndex] * energy;
     }
@@ -320,6 +322,9 @@ export class VolumetricPass extends Pass {
   private readonly compositeQuad: FullScreenQuad;
   private readonly noiseTexture: THREE.Data3DTexture;
   private readonly portalCount: number;
+  private readonly prevViewportScratch = new THREE.Vector4();
+  private readonly prevScissorScratch = new THREE.Vector4();
+  private readonly flashLookTargetScratch = new THREE.Vector3();
 
   constructor(camera: THREE.PerspectiveCamera, scene: THREE.Scene, lowQuality: boolean) {
     super();
@@ -560,7 +565,8 @@ export class VolumetricPass extends Pass {
     this.flashShadowCamera.position.copy(position).addScaledVector(direction, 0.04);
     this.flashShadowCamera.up.set(0, 1, 0);
     if (Math.abs(direction.y) > 0.98) this.flashShadowCamera.up.set(0, 0, -1);
-    this.flashShadowCamera.lookAt(position.clone().add(direction));
+    this.flashLookTargetScratch.copy(position).add(direction);
+    this.flashShadowCamera.lookAt(this.flashLookTargetScratch);
     this.flashShadowCamera.fov = THREE.MathUtils.radToDeg(2 * Math.acos(THREE.MathUtils.clamp(cosOuter, -1, 1))) + 3.0;
     this.flashShadowCamera.far = Math.max(4.0, maxDistance + 1.0);
     this.flashShadowCamera.updateProjectionMatrix();
@@ -598,8 +604,8 @@ export class VolumetricPass extends Pass {
     const previousAutoClear = renderer.autoClear;
     const previousShadowAutoUpdate = renderer.shadowMap.autoUpdate;
     const previousScissorTest = renderer.getScissorTest();
-    const previousViewport = renderer.getViewport(new THREE.Vector4());
-    const previousScissor = renderer.getScissor(new THREE.Vector4());
+    const previousViewport = renderer.getViewport(this.prevViewportScratch);
+    const previousScissor = renderer.getScissor(this.prevScissorScratch);
     const previousTarget = renderer.getRenderTarget();
     this.hideShadowExcludedObjects();
     this.scene.overrideMaterial = this.depthMaterial;

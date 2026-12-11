@@ -10,7 +10,9 @@ export function ItemIcon({ itemId, className = 'w-6 h-6' }: ItemIconProps) {
     case 'study_key':
     case 'padlock_key':
     case 'safe_key':
-    case 'master_key': {
+    case 'master_key':
+    case 'clock_key':
+    case 'latch_key': {
       const fill =
         itemId === 'master_key'
           ? '#f2c94c'
@@ -18,11 +20,21 @@ export function ItemIcon({ itemId, className = 'w-6 h-6' }: ItemIconProps) {
             ? '#9aa8b8'
             : itemId === 'safe_key'
               ? '#dfb864'
-              : '#d4a64a';
+              : itemId === 'clock_key'
+                ? '#e6b25c'
+                : itemId === 'latch_key'
+                  ? '#e07a48'
+                  : '#d4a64a';
       return (
         <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
           <circle cx="7.5" cy="12" r="4.2" stroke="#18120c" strokeWidth="3.5" />
           <circle cx="7.5" cy="12" r="4.2" stroke={fill} strokeWidth="2.1" />
+          {itemId === 'clock_key' && (
+            <path d="M5.5 7.5V5M9.5 7.5V5" stroke={fill} strokeWidth="1.8" strokeLinecap="round" />
+          )}
+          {itemId === 'latch_key' && (
+            <circle cx="7.5" cy="12" r="1.4" fill="#f59e0b" />
+          )}
           <path d="M11.5 12H21M17 12V15.5M20 12V16" stroke="#18120c" strokeWidth="3.4" strokeLinecap="round" />
           <path d="M11.5 12H21M17 12V15.5M20 12V16" stroke={fill} strokeWidth="2" strokeLinecap="round" />
         </svg>

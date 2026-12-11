@@ -499,23 +499,40 @@ export function buildItemMesh(itemId: ItemId, textures?: HouseTextures): THREE.G
     itemId === 'study_key' ||
     itemId === 'padlock_key' ||
     itemId === 'safe_key' ||
-    itemId === 'master_key'
+    itemId === 'master_key' ||
+    itemId === 'clock_key' ||
+    itemId === 'latch_key' ||
+    itemId === 'library_key'
   ) {
     const mat =
       itemId === 'master_key'
         ? goldMat
-        : itemId === 'padlock_key'
+        : itemId === 'padlock_key' || itemId === 'library_key'
           ? ironMat
-          : brassMat;
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.06, 0.015, 8, 16), mat);
+          : itemId === 'latch_key'
+            ? redHandleMat
+            : brassMat;
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(itemId === 'clock_key' ? 0.068 : 0.06, 0.015, 8, 16),
+      itemId === 'latch_key' ? brassMat : mat,
+    );
     ring.rotation.x = Math.PI / 2;
     ring.position.z = -0.1;
-    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.22, 8), mat);
+    const shaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.014, 0.014, 0.22, 8),
+      itemId === 'latch_key' ? ironMat : mat,
+    );
     shaft.rotation.x = Math.PI / 2;
     shaft.position.z = 0.04;
-    const bit1 = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.014, 0.025), mat);
-    bit1.position.set(0.025, 0, 0.12);
-    const bit2 = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.014, 0.02), mat);
+    const bit1 = new THREE.Mesh(
+      new THREE.BoxGeometry(itemId === 'latch_key' ? 0.056 : 0.045, 0.016, 0.026),
+      itemId === 'latch_key' ? brassMat : mat,
+    );
+    bit1.position.set(0.026, 0, 0.12);
+    const bit2 = new THREE.Mesh(
+      new THREE.BoxGeometry(0.032, 0.014, 0.02),
+      itemId === 'latch_key' ? brassMat : mat,
+    );
     bit2.position.set(0.018, 0, 0.08);
     g.add(ring, shaft, bit1, bit2);
     if (itemId === 'master_key') {
@@ -525,6 +542,40 @@ export function buildItemMesh(itemId: ItemId, textures?: HouseTextures): THREE.G
       );
       jewel.position.set(0, 0.015, -0.1);
       g.add(jewel);
+    } else if (itemId === 'clock_key') {
+      const wingL = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.014, 0.038), goldMat);
+      wingL.position.set(-0.075, 0, -0.1);
+      const wingR = wingL.clone();
+      wingR.position.x = 0.075;
+      g.add(wingL, wingR);
+    } else if (itemId === 'latch_key') {
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.035, 10), redHandleMat);
+      collar.rotation.x = Math.PI / 2;
+      collar.position.set(0, 0, -0.02);
+      const amber = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.024, 0),
+        new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.2, metalness: 0.3, emissive: 0x6b3a08 }),
+      );
+      amber.position.set(0, 0.015, -0.1);
+      g.add(collar, amber);
+    } else if (itemId === 'library_key') {
+      const sapphire = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.024, 0),
+        new THREE.MeshStandardMaterial({ color: 0x67b0d6, roughness: 0.18, metalness: 0.25, emissive: 0x16496b }),
+      );
+      sapphire.position.set(0, 0.015, -0.1);
+      g.add(sapphire);
+    }
+  } else if (itemId === 'valve_wheel') {
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.018, 8, 18), brassMat);
+    rim.rotation.x = Math.PI / 2;
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.042, 10), ironMat);
+    g.add(rim, hub);
+    for (let s = 0; s < 4; s++) {
+      const spoke = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 0.22, 6), brassMat);
+      spoke.rotation.z = Math.PI / 2;
+      spoke.rotation.y = (s * Math.PI) / 4;
+      g.add(spoke);
     }
   } else if (itemId === 'wire_cutters') {
     // Twin pivoted jaws + insulated handles
@@ -679,6 +730,113 @@ export function buildBatteryCellMesh(textures?: HouseTextures): THREE.Group {
   return g;
 }
 
+/**
+ * Optional Whispering Relic collectible meshes (Silver Locket, Obsidian Chalice, Iron Idol).
+ */
+export function buildRelicMesh(relicId: string, textures?: HouseTextures): THREE.Group {
+  const g = new THREE.Group();
+  const brassMat = new THREE.MeshStandardMaterial({
+    map: textures?.tarnishedBrassMap ?? null,
+    color: 0xf4d27a,
+    roughness: 0.28,
+    metalness: 0.9,
+    emissive: 0x5c3e12,
+    emissiveIntensity: 0.7,
+  });
+
+  if (relicId === 'relic_study') {
+    const silverMat = new THREE.MeshStandardMaterial({
+      color: 0xdce4ee,
+      roughness: 0.22,
+      metalness: 0.92,
+      emissive: 0x3b4d60,
+      emissiveIntensity: 0.75,
+    });
+    const cushion = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.11, 0.12, 0.03, 14),
+      new THREE.MeshStandardMaterial({ color: 0x3e1518, roughness: 0.9 }),
+    );
+    cushion.position.y = 0.015;
+    const locket = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.068, 0.022, 16), silverMat);
+    locket.position.y = 0.045;
+    const loop = new THREE.Mesh(new THREE.TorusGeometry(0.024, 0.006, 6, 12), silverMat);
+    loop.rotation.x = Math.PI / 2;
+    loop.position.set(0, 0.048, -0.075);
+    const pearl = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.026, 0),
+      new THREE.MeshStandardMaterial({ color: 0xe6f2ff, emissive: 0x7cb8e8, emissiveIntensity: 1.4, roughness: 0.18 }),
+    );
+    pearl.position.y = 0.062;
+    g.add(cushion, locket, loop, pearl);
+  } else if (relicId === 'relic_master') {
+    const obsidianMat = new THREE.MeshStandardMaterial({
+      color: 0x1e1824,
+      roughness: 0.16,
+      metalness: 0.55,
+      emissive: 0x420b12,
+      emissiveIntensity: 0.75,
+    });
+    const runeMat = new THREE.MeshStandardMaterial({
+      color: 0xe04848,
+      emissive: 0xc82828,
+      emissiveIntensity: 1.4,
+      roughness: 0.25,
+    });
+    const pts = [
+      new THREE.Vector2(0.0, 0.0),
+      new THREE.Vector2(0.068, 0.0),
+      new THREE.Vector2(0.065, 0.018),
+      new THREE.Vector2(0.022, 0.04),
+      new THREE.Vector2(0.022, 0.11),
+      new THREE.Vector2(0.082, 0.155),
+      new THREE.Vector2(0.09, 0.24),
+      new THREE.Vector2(0.078, 0.24),
+    ];
+    const cup = new THREE.Mesh(new THREE.LatheGeometry(pts, 16), obsidianMat);
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.084, 0.009, 6, 18), runeMat);
+    band.rotation.x = Math.PI / 2;
+    band.position.y = 0.2;
+    const stemRing = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.008, 6, 12), brassMat);
+    stemRing.rotation.x = Math.PI / 2;
+    stemRing.position.y = 0.085;
+    g.add(cup, band, stemRing);
+  } else {
+    // relic_cellar: Iron Idol
+    const ironMat = new THREE.MeshStandardMaterial({
+      map: textures?.wroughtIronMap ?? null,
+      color: 0x6f7782,
+      roughness: 0.45,
+      metalness: 0.85,
+      emissive: 0x4a2410,
+      emissiveIntensity: 0.65,
+    });
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.045, 0.14), ironMat);
+    plinth.position.y = 0.0225;
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.056, 0.14, 8), ironMat);
+    torso.position.y = 0.11;
+    const head = new THREE.Mesh(new THREE.DodecahedronGeometry(0.046, 0), ironMat);
+    head.position.y = 0.21;
+    const crown = new THREE.Mesh(new THREE.TorusGeometry(0.042, 0.008, 6, 14), brassMat);
+    crown.rotation.x = Math.PI / 2;
+    crown.position.y = 0.25;
+    const eyeMat = new THREE.MeshStandardMaterial({
+      color: 0xffaa44,
+      emissive: 0xff7b1a,
+      emissiveIntensity: 1.8,
+    });
+    const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.01, 6, 6), eyeMat);
+    eyeL.position.set(-0.016, 0.215, 0.04);
+    const eyeR = eyeL.clone();
+    eyeR.position.x = 0.016;
+    g.add(plinth, torso, head, crown, eyeL, eyeR);
+  }
+
+  g.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) obj.castShadow = true;
+  });
+  return g;
+}
+
 export interface BuiltBreakerBox {
   root: THREE.Group;
   leverPivot: THREE.Group;
@@ -761,11 +919,208 @@ export function buildBreakerBoxRig(textures: HouseTextures): BuiltBreakerBox {
   };
 }
 
+export interface BuiltBoilerValve {
+  root: THREE.Group;
+  wheelPivot: THREE.Group;
+  needlePivot: THREE.Group;
+  statusLedMat: THREE.MeshStandardMaterial;
+  interactMeshes: THREE.Object3D[];
+}
+
+/**
+ * Heavy Cast-Iron Boiler Manifold, Pressure Gauge & Valve Spindle mounted in the Basement Boiler Vault.
+ */
+export function buildBoilerValveRig(textures?: HouseTextures): BuiltBoilerValve {
+  const root = new THREE.Group();
+  const ironMat = new THREE.MeshStandardMaterial({
+    map: textures?.wroughtIronMap ?? null,
+    normalMap: textures?.wroughtIronNormal ?? null,
+    roughnessMap: textures?.wroughtIronRough ?? null,
+    color: 0x6c7580,
+    roughness: 0.78,
+    metalness: 0.84,
+  });
+  const brassMat = new THREE.MeshStandardMaterial({
+    map: textures?.tarnishedBrassMap ?? null,
+    color: 0xe6b968,
+    roughness: 0.42,
+    metalness: 0.88,
+  });
+  const dialMat = new THREE.MeshStandardMaterial({
+    color: 0xe8e0cf,
+    roughness: 0.55,
+  });
+  const statusLedMat = new THREE.MeshStandardMaterial({
+    color: 0xff453a,
+    emissive: 0xd9281e,
+    emissiveIntensity: 1.9,
+    roughness: 0.25,
+  });
+
+  const manifoldPlate = new THREE.Mesh(new THREE.BoxGeometry(0.92, 1.15, 0.16), ironMat);
+  manifoldPlate.castShadow = true;
+  manifoldPlate.receiveShadow = true;
+
+  const pipeL = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 1.55, 10), ironMat);
+  pipeL.position.set(-0.28, 0.05, 0.08);
+  const pipeR = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 1.55, 10), ironMat);
+  pipeR.position.set(0.28, 0.05, 0.08);
+  const crossPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.68, 10), brassMat);
+  crossPipe.rotation.z = Math.PI / 2;
+  crossPipe.position.set(0, -0.08, 0.12);
+
+  const gaugeRim = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.08, 16), brassMat);
+  gaugeRim.rotation.x = Math.PI / 2;
+  gaugeRim.position.set(0, 0.34, 0.12);
+  const gaugeFace = new THREE.Mesh(new THREE.CylinderGeometry(0.145, 0.145, 0.02, 16), dialMat);
+  gaugeFace.rotation.x = Math.PI / 2;
+  gaugeFace.position.set(0, 0.34, 0.16);
+
+  const needlePivot = new THREE.Group();
+  needlePivot.position.set(0, 0.34, 0.176);
+  const needle = new THREE.Mesh(
+    new THREE.BoxGeometry(0.014, 0.11, 0.01),
+    new THREE.MeshStandardMaterial({ color: 0xb92222, roughness: 0.3 }),
+  );
+  needle.position.y = 0.04;
+  needlePivot.add(needle);
+  needlePivot.rotation.z = 0.9; // low pressure initially
+
+  const statusLed = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), statusLedMat);
+  statusLed.position.set(-0.26, 0.38, 0.14);
+
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.036, 0.18, 10), brassMat);
+  stem.rotation.x = Math.PI / 2;
+  stem.position.set(0, -0.08, 0.22);
+
+  const wheelPivot = new THREE.Group();
+  wheelPivot.position.set(0, -0.08, 0.3);
+  wheelPivot.visible = false;
+  const wheelRim = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.026, 8, 20), brassMat);
+  const wheelHub = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.052, 0.05, 10), ironMat);
+  wheelHub.rotation.x = Math.PI / 2;
+  wheelPivot.add(wheelRim, wheelHub);
+  for (let s = 0; s < 4; s++) {
+    const spoke = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.38, 6), brassMat);
+    spoke.rotation.z = (s * Math.PI) / 4;
+    wheelPivot.add(spoke);
+  }
+
+  root.add(manifoldPlate, pipeL, pipeR, crossPipe, gaugeRim, gaugeFace, needlePivot, statusLed, stem, wheelPivot);
+  return {
+    root,
+    wheelPivot,
+    needlePivot,
+    statusLedMat,
+    interactMeshes: [manifoldPlate, crossPipe, gaugeRim, gaugeFace, stem, wheelRim, wheelHub],
+  };
+}
+
+export interface BuiltBelfryChime {
+  root: THREE.Group;
+  bellPivots: THREE.Group[];
+  crystalMat: THREE.MeshStandardMaterial;
+  interactMeshes: THREE.Object3D[];
+}
+
+/**
+ * Timber Belfry Bell-Frame with 3 Graded Cast-Bronze Chimes & Pull Chain (Upper East Belfry Tower).
+ */
+export function buildBelfryChimeRig(textures?: HouseTextures): BuiltBelfryChime {
+  const root = new THREE.Group();
+  const woodMat = new THREE.MeshStandardMaterial({
+    map: textures?.walnutGrainMap ?? textures?.darkWoodMap ?? null,
+    normalMap: textures?.walnutGrainNormal ?? textures?.darkWoodNormal ?? null,
+    roughnessMap: textures?.walnutGrainRough ?? textures?.darkWoodRough ?? null,
+    color: 0xb08b6a,
+    roughness: 0.78,
+    metalness: 0.05,
+  });
+  const ironMat = new THREE.MeshStandardMaterial({
+    map: textures?.wroughtIronMap ?? null,
+    color: 0x5c646d,
+    roughness: 0.76,
+    metalness: 0.85,
+  });
+  const bronzeMat = new THREE.MeshStandardMaterial({
+    map: textures?.tarnishedBrassMap ?? null,
+    color: 0xd99e4e,
+    roughness: 0.36,
+    metalness: 0.88,
+  });
+  const crystalMat = new THREE.MeshStandardMaterial({
+    color: 0xe64a3b,
+    emissive: 0xaa2018,
+    emissiveIntensity: 1.85,
+    roughness: 0.2,
+    metalness: 0.3,
+  });
+
+  const base = new THREE.Mesh(new THREE.BoxGeometry(2.55, 0.22, 0.68), woodMat);
+  base.position.y = 0.11;
+  base.castShadow = true;
+  base.receiveShadow = true;
+
+  const postL = new THREE.Mesh(new THREE.BoxGeometry(0.22, 3.05, 0.24), woodMat);
+  postL.position.set(-1.08, 1.62, 0);
+  postL.castShadow = true;
+  const postR = postL.clone();
+  postR.position.x = 1.08;
+
+  const lintel = new THREE.Mesh(new THREE.BoxGeometry(2.65, 0.24, 0.32), woodMat);
+  lintel.position.set(0, 3.08, 0);
+  lintel.castShadow = true;
+
+  const resonanceCrest = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), crystalMat);
+  resonanceCrest.position.set(0, 3.36, 0);
+
+  const rope = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 1.85, 8), ironMat);
+  rope.position.set(0.75, 1.98, 0.18);
+  const handleGrip = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.24, 10), bronzeMat);
+  handleGrip.position.set(0.75, 1.04, 0.18);
+
+  root.add(base, postL, postR, lintel, resonanceCrest, rope, handleGrip);
+
+  const bellPivots: THREE.Group[] = [];
+  const bellSpecs: [number, number][] = [
+    [-0.64, 0.23],
+    [0.0, 0.29],
+    [0.64, 0.21],
+  ];
+  const interactMeshes: THREE.Object3D[] = [base, postL, postR, lintel, rope, handleGrip, resonanceCrest];
+
+  for (let i = 0; i < bellSpecs.length; i++) {
+    const [bx, r] = bellSpecs[i];
+    const pivot = new THREE.Group();
+    pivot.position.set(bx, 2.95, 0);
+    const pts = [
+      new THREE.Vector2(0.0, 0.0),
+      new THREE.Vector2(r * 0.42, -0.02),
+      new THREE.Vector2(r * 0.54, -r * 0.65),
+      new THREE.Vector2(r * 0.85, -r * 1.45),
+      new THREE.Vector2(r * 1.02, -r * 1.75),
+      new THREE.Vector2(r * 0.88, -r * 1.78),
+    ];
+    const bellBody = new THREE.Mesh(new THREE.LatheGeometry(pts, 16), bronzeMat);
+    bellBody.castShadow = true;
+    const clapper = new THREE.Mesh(new THREE.SphereGeometry(r * 0.2, 8, 8), ironMat);
+    clapper.position.y = -r * 1.78;
+    pivot.add(bellBody, clapper);
+    root.add(pivot);
+    bellPivots.push(pivot);
+    interactMeshes.push(bellBody);
+  }
+
+  return { root, bellPivots, crystalMat, interactMeshes };
+}
+
 export interface EscapeLockVisuals {
   planksGroup: THREE.Group;
   wireGroup: THREE.Group;
   padlockGroup: THREE.Group;
   deadboltGroup: THREE.Group;
+  latchGroup: THREE.Group;
+  wardenSealGroup?: THREE.Group;
 }
 
 export interface BuiltDoor {
@@ -916,8 +1271,45 @@ export function buildDoorRig(def: DoorDef, textures: HouseTextures): BuiltDoor {
     deadboltGroup.add(plate, bolt);
     pivot.add(deadboltGroup);
 
-    escapeVisuals = { planksGroup, wireGroup, padlockGroup, deadboltGroup };
-  } else if (def.lockedBy === 'study_key') {
+    // 5th Lock: Forged Bronze-Copper Sanctum Latch
+    const latchGroup = new THREE.Group();
+    const copperLatchMat = new THREE.MeshStandardMaterial({
+      map: textures.tarnishedBrassMap,
+      color: 0xd97d48,
+      roughness: 0.42,
+      metalness: 0.88,
+    });
+    const latchEscutcheon = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.26, 0.06), copperLatchMat);
+    latchEscutcheon.position.set(def.width * 0.26, 1.15, -0.07);
+    const latchBar = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.08, 0.06), copperLatchMat);
+    latchBar.position.set(def.width * 0.14, 1.15, -0.105);
+    const latchKeyhole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.032, 0.032, 0.04, 10),
+      new THREE.MeshStandardMaterial({ color: 0x161210, roughness: 0.9 }),
+    );
+    latchKeyhole.rotation.x = Math.PI / 2;
+    latchKeyhole.position.set(def.width * 0.26, 1.15, -0.105);
+    latchGroup.add(latchEscutcheon, latchBar, latchKeyhole);
+    pivot.add(latchGroup);
+
+    // Warden Spectral Seal (shattered by Belfry Chimes)
+    const wardenSealGroup = new THREE.Group();
+    const sealMat = new THREE.MeshStandardMaterial({
+      color: 0xc93b32,
+      emissive: 0x8c1812,
+      emissiveIntensity: 1.4,
+      roughness: 0.3,
+      metalness: 0.65,
+    });
+    const sealRing = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.028, 8, 20), sealMat);
+    sealRing.position.set(def.width * 0.5, 1.56, -0.09);
+    const sealCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.095, 0), sealMat);
+    sealCore.position.set(def.width * 0.5, 1.56, -0.09);
+    wardenSealGroup.add(sealRing, sealCore);
+    pivot.add(wardenSealGroup);
+
+    escapeVisuals = { planksGroup, wireGroup, padlockGroup, deadboltGroup, latchGroup, wardenSealGroup };
+  } else if (def.lockedBy === 'study_key' || def.lockedBy === 'library_key') {
     lockBadgeMesh = new THREE.Group();
     const plate = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.18, 0.04), brassMat);
     plate.position.set(def.width * 0.84, 1.25, 0.06);
@@ -958,6 +1350,7 @@ export interface BuiltContainer {
   openPivot: THREE.Group;
   interactMeshes: THREE.Object3D[];
   itemAnchor: THREE.Group;
+  pendulum?: THREE.Group;
 }
 
 /**
@@ -999,6 +1392,7 @@ export function buildContainerRig(def: ContainerDef, textures: HouseTextures): B
   const openPivot = new THREE.Group();
   const itemAnchor = new THREE.Group();
   const interactMeshes: THREE.Object3D[] = [];
+  let pendulum: THREE.Group | undefined;
 
   if (def.kind === 'drawer' || def.kind === 'cabinet') {
     // Desk/Dresser body elevated on 4 legs (scaled to enlarged rooms)
@@ -1112,6 +1506,127 @@ export function buildContainerRig(def: ContainerDef, textures: HouseTextures): B
     itemAnchor.position.set(0, -0.08, 0.22);
     root.add(itemAnchor);
     interactMeshes.push(frame, ...openPivot.children);
+  } else if (def.kind === 'display') {
+    // Glass Vitrine Display Table (Attic Trophy Room; rotY = -PI/2 -> local X = Z, local Z = -X)
+    const tableW = 2.65;
+    const tableD = 1.85;
+    const top = new THREE.Mesh(new THREE.BoxGeometry(tableW, 0.1, tableD), woodMat);
+    top.position.y = 0.95;
+    top.castShadow = true;
+    top.receiveShadow = true;
+    const apron = new THREE.Mesh(new THREE.BoxGeometry(tableW * 0.88, 0.16, tableD * 0.82), woodMat);
+    apron.position.y = 0.84;
+    const velvetBed = new THREE.Mesh(
+      new THREE.BoxGeometry(1.5, 0.03, 0.95),
+      new THREE.MeshStandardMaterial({
+        map: textures.velvetDamaskMap,
+        color: 0x7b2c2a,
+        roughness: 0.92,
+      }),
+    );
+    velvetBed.position.y = 1.015;
+    const legGeo = new THREE.BoxGeometry(0.11, 0.9, 0.11);
+    for (const lx of [-tableW * 0.42, tableW * 0.42]) {
+      for (const lz of [-tableD * 0.36, tableD * 0.36]) {
+        const leg = new THREE.Mesh(legGeo, woodMat);
+        leg.position.set(lx, 0.45, lz);
+        leg.castShadow = true;
+        root.add(leg);
+      }
+    }
+    const brassTrim = new THREE.Mesh(new THREE.BoxGeometry(1.58, 0.04, 1.04), brassMat);
+    brassTrim.position.y = 1.01;
+    root.add(top, apron, velvetBed, brassTrim);
+
+    // Hinged glass vitrine cover on back (-Z) edge
+    openPivot.position.set(0, 1.02, -0.5);
+    const glassMat = new THREE.MeshStandardMaterial({
+      color: 0xb8d4e6,
+      roughness: 0.12,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+    });
+    const glassHood = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.34, 0.98), glassMat);
+    glassHood.position.set(0, 0.17, 0.5);
+    const glassRim = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.04, 1.02), brassMat);
+    glassRim.position.set(0, 0.34, 0.5);
+    const latchKnob = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 8), brassMat);
+    latchKnob.position.set(0, 0.06, 1.0);
+    openPivot.add(glassHood, glassRim, latchKnob);
+    root.add(openPivot);
+
+    // Place key cleanly on the velvet display cushion above table top
+    itemAnchor.position.set(0, 1.04, 0);
+    root.add(itemAnchor);
+    interactMeshes.push(top, brassTrim, glassHood, glassRim, latchKnob);
+  } else if (def.kind === 'clock') {
+    // Interactive Grandfather Clock with hinged glazed waist door & brass pendulum
+    const clockGroup = new THREE.Group();
+    const plinth = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.35, 0.5), woodMat);
+    plinth.position.y = 0.175;
+    const trunk = new THREE.Mesh(new THREE.BoxGeometry(0.58, 1.45, 0.4), woodMat);
+    trunk.position.y = 1.07;
+    const recess = new THREE.Mesh(
+      new THREE.BoxGeometry(0.36, 0.85, 0.06),
+      new THREE.MeshStandardMaterial({ color: 0x16120e, roughness: 0.9 }),
+    );
+    recess.position.set(0, 1.15, 0.18);
+    const hood = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.62, 0.46), woodMat);
+    hood.position.y = 2.08;
+    const pediment = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.32, 4), woodMat);
+    pediment.rotation.y = Math.PI / 4;
+    pediment.position.y = 2.55;
+    const dial = new THREE.Mesh(
+      new THREE.CircleGeometry(0.22, 20),
+      new THREE.MeshStandardMaterial({ map: textures.clockFaceMap, roughness: 0.5 }),
+    );
+    dial.position.set(0, 2.08, 0.24);
+    clockGroup.add(plinth, trunk, recess, hood, pediment, dial);
+
+    pendulum = new THREE.Group();
+    pendulum.position.set(0, 1.55, 0.22);
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.65, 6), brassMat);
+    rod.position.y = -0.32;
+    const bob = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.04, 16), brassMat);
+    bob.rotation.x = Math.PI / 2;
+    bob.position.y = -0.65;
+    pendulum.add(rod, bob);
+    clockGroup.add(pendulum);
+    clockGroup.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+      }
+    });
+    clockGroup.scale.setScalar(1.22);
+    root.add(clockGroup);
+
+    // Hinged brass & wood waist door covering front recess (scaled world dims)
+    openPivot.position.set(-0.27, 1.16, 0.3);
+    const doorFrame = new THREE.Mesh(new THREE.BoxGeometry(0.5, 1.0, 0.045), woodMat);
+    doorFrame.position.set(0.25, 0, 0);
+    const paneGlass = new THREE.Mesh(
+      new THREE.BoxGeometry(0.34, 0.78, 0.025),
+      new THREE.MeshStandardMaterial({
+        color: 0xb0cad6,
+        roughness: 0.15,
+        transparent: true,
+        opacity: 0.35,
+        depthWrite: false,
+      }),
+    );
+    paneGlass.position.set(0.25, 0, 0.018);
+    const lockPlate = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.11, 0.03), brassMat);
+    lockPlate.position.set(0.45, 0.04, 0.03);
+    openPivot.add(doorFrame, paneGlass, lockPlate);
+    root.add(openPivot);
+
+    // Place latch_key cleanly in front of the solid trunk face (z=0.244) so it is visible & raycastable
+    itemAnchor.position.set(0, 1.04, 0.42);
+    root.add(itemAnchor);
+    interactMeshes.push(trunk, recess, doorFrame, paneGlass, lockPlate);
   } else {
     const crateMat = new THREE.MeshStandardMaterial({
       map: textures.crateStencilMap,
@@ -1145,7 +1660,7 @@ export function buildContainerRig(def: ContainerDef, textures: HouseTextures): B
     interactMeshes.push(chestBody, lid);
   }
 
-  return { def, root, openPivot, interactMeshes, itemAnchor };
+  return { def, root, openPivot, interactMeshes, itemAnchor, pendulum };
 }
 
 export interface BuiltHidingSpot {

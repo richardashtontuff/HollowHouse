@@ -28,6 +28,7 @@ const INITIAL_HUD: HudSnapshot = {
     wireCut: false,
     padlockOpened: false,
     deadboltOpened: false,
+    latchOpened: false,
   },
   objectiveHint: 'STEP 1/2: Upstairs, search the Master Bedroom Dresser for the Breaker Fuse.',
   promptText: null,
@@ -40,6 +41,9 @@ const INITIAL_HUD: HudSnapshot = {
   timesSpotted: 0,
   pointerLocked: false,
   muted: false,
+  soundtrackTheme: 'adaptive_jaws',
+  jumpscareFlash: 0,
+  flickerIntensity: 0,
   bestTimeSeconds: null,
   playerX: PLAYER_SPAWN.x,
   playerZ: PLAYER_SPAWN.z,
@@ -47,6 +51,14 @@ const INITIAL_HUD: HudSnapshot = {
   roomName: 'Guest Bedroom',
   openedContainerIds: [],
   unlockedDoorIds: ['door_bedroom', 'door_parlor_bed', 'door_kitchen', 'door_master', 'door_cellar'],
+  bonusChallenges: {
+    relicsCollected: 0,
+    relicsTotal: 3,
+    collectedRelicIds: [],
+    ghostRunEligible: true,
+    speedRunEligible: true,
+    nightOneEligible: true,
+  },
 };
 
 export default function App() {
@@ -186,6 +198,14 @@ export default function App() {
           setMapOpen(false);
           engineRef.current?.returnToTitle();
         }}
+        onSelectTheme={(theme) => engineRef.current?.setSoundtrackTheme(theme)}
+        onPreviewTheme={(theme) => engineRef.current?.previewSoundtrack(theme)}
+        onStopPreview={() => engineRef.current?.stopSoundtrackPreview()}
+        onExportWav={(theme) =>
+          engineRef.current
+            ? engineRef.current.renderSoundtrackWav(theme)
+            : Promise.reject(new Error('Audio engine unavailable'))
+        }
       />
     </main>
   );

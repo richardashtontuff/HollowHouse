@@ -13,8 +13,16 @@ export type ItemId =
   | 'safe_key'
   | 'master_key'
   | 'breaker_fuse'
+  | 'clock_key'
+  | 'latch_key'
+  | 'library_key'
+  | 'valve_wheel'
   | 'glass_bottle'
   | 'tin_mug';
+
+export type SoundtrackTheme = 'adaptive_jaws' | 'gothic_manor' | 'relentless_chase';
+
+export type RunRank = 'S' | 'A' | 'B' | 'C';
 
 export interface ItemDef {
   id: ItemId;
@@ -51,7 +59,7 @@ export interface DoorDef {
   dir: 1 | -1;
   openSign: 1 | -1;
   initiallyOpen: boolean;
-  lockedBy?: 'study_key' | 'wire_cutters' | 'escape_locks';
+  lockedBy?: 'study_key' | 'wire_cutters' | 'library_key' | 'escape_locks';
   lockedHint?: string;
 }
 
@@ -63,7 +71,7 @@ export interface ContainerDef {
   y: number;
   z: number;
   rotY: number;
-  kind: 'drawer' | 'cabinet' | 'safe' | 'vent' | 'crate';
+  kind: 'drawer' | 'cabinet' | 'safe' | 'vent' | 'crate' | 'display' | 'clock';
   requiresItem?: ItemId;
   requiresHint?: string;
   initialItem: ItemId | null;
@@ -107,11 +115,30 @@ export interface BatteryPickupDef {
   floor: HouseFloor;
 }
 
+export interface RelicPickupDef {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  floor: HouseFloor;
+}
+
+export interface BonusChallengesState {
+  relicsCollected: number;
+  relicsTotal: number;
+  collectedRelicIds: string[];
+  ghostRunEligible: boolean;
+  speedRunEligible: boolean;
+  nightOneEligible: boolean;
+}
+
 export interface EscapeLocksState {
   planksRemoved: boolean; // requires crowbar
   wireCut: boolean;       // requires wire_cutters
   padlockOpened: boolean; // requires padlock_key
   deadboltOpened: boolean;// requires master_key
+  latchOpened: boolean;   // requires latch_key
 }
 
 export interface NoiseEvent {
@@ -184,6 +211,18 @@ export interface GrannyAIState {
   lastProgressX: number;
   lastProgressZ: number;
   nudgeSign: number;
+  recentPatrolIds?: string[];
+  lastKnownPlayerPos?: { x: number; y: number; z: number } | null;
+  lastKnownPlayerVel?: { x: number; z: number } | null;
+  searchSweepIndex?: number;
+  stuckAnchorX?: number;
+  stuckAnchorY?: number;
+  stuckAnchorZ?: number;
+  stuckDwellTimer?: number;
+  stuckRecoveryCount?: number;
+  stuckBypassTimer?: number;
+  recentClosedDoorId?: string | null;
+  recentClosedDoorTimer?: number;
 }
 
 export interface HudSnapshot {
@@ -198,6 +237,8 @@ export interface HudSnapshot {
   crouching: boolean;
   flashlightOn: boolean;
   powerRestored: boolean;
+  boilerPressurized: boolean;
+  belfryChimed: boolean;
   grannyStunnedSeconds: number;
   hidingIn: string | null;
   trappedProgress: number; // >0 when caught in bear trap
@@ -222,4 +263,8 @@ export interface HudSnapshot {
   roomName: string;
   openedContainerIds: string[];
   unlockedDoorIds: string[];
+  soundtrackTheme: SoundtrackTheme;
+  jumpscareFlash: number;
+  flickerIntensity: number;
+  bonusChallenges: BonusChallengesState;
 }

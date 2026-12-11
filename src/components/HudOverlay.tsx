@@ -54,13 +54,14 @@ export function HudOverlay({
     Number(hud.escapeLocks.planksRemoved) +
     Number(hud.escapeLocks.wireCut) +
     Number(hud.escapeLocks.padlockOpened) +
-    Number(hud.escapeLocks.deadboltOpened);
+    Number(hud.escapeLocks.deadboltOpened) +
+    Number(hud.escapeLocks.latchOpened);
 
   const dangerVignette =
-    hud.grannyAlert === 'hunting'
-      ? 'inset 0 0 115px rgba(155, 18, 18, 0.58)'
-      : hud.grannyDistance < 9
-        ? 'inset 0 0 85px rgba(110, 22, 18, 0.32)'
+    hud.grannyAlert === 'hunting' || hud.flickerIntensity > 0.72
+      ? 'inset 0 0 125px rgba(175, 18, 18, 0.65)'
+      : hud.grannyDistance < 10 || hud.flickerIntensity > 0.3
+        ? 'inset 0 0 92px rgba(125, 22, 18, 0.38)'
         : 'inset 0 0 70px rgba(0, 0, 0, 0.42)';
 
   const activeItemId = hud.inventory[hud.activeSlot];
@@ -110,31 +111,51 @@ export function HudOverlay({
         {/* Exit Barrier & House Power Status Strip (zero pills) */}
         <div className="flex items-center justify-between gap-2 sm:gap-3 font-ui text-[11px] sm:text-xs uppercase tracking-wider">
           <span className="text-[#9e917e] font-semibold whitespace-nowrap">
-            Exit <span className="font-mono-hud text-[#e2b85e] font-bold tabular-nums ml-0.5">{locksCleared}/4</span>
+            Exit <span className="font-mono-hud text-[#e2b85e] font-bold tabular-nums ml-0.5">{locksCleared}/5</span>
             <span className="text-[#4a3f32] mx-1">·</span>
             <span className={hud.powerRestored ? 'text-[#7fd496]' : 'text-[#5cc8dc]'}>
-              {hud.powerRestored ? 'PWR ON' : 'PWR OFF'}
+              {hud.powerRestored ? 'PWR' : 'NO PWR'}
             </span>
           </span>
-          <div className="flex items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] tracking-wide font-semibold">
+          <div className="flex items-center gap-1 sm:gap-1.5 text-[10px] sm:text-[11px] tracking-wide font-semibold">
             {[
               { label: 'Planks', short: 'P', ok: hud.escapeLocks.planksRemoved },
               { label: 'Wire', short: 'W', ok: hud.escapeLocks.wireCut },
-              { label: 'Padlock', short: 'K', ok: hud.escapeLocks.padlockOpened },
-              { label: 'Deadbolt', short: 'D', ok: hud.escapeLocks.deadboltOpened },
+              { label: 'Pad', short: 'K', ok: hud.escapeLocks.padlockOpened },
+              { label: 'Bolt', short: 'D', ok: hud.escapeLocks.deadboltOpened },
+              { label: 'Latch', short: 'L', ok: hud.escapeLocks.latchOpened },
             ].map((lk, i) => (
               <span
                 key={lk.label}
                 title={`${lk.label}: ${lk.ok ? 'Cleared' : 'Locked'}`}
                 className={lk.ok ? 'text-[#7fd496]' : 'text-[#877b6b]'}
               >
-                {i > 0 && <span className="text-[#4a3f32] mr-1 sm:mr-1.5">·</span>}
+                {i > 0 && <span className="text-[#4a3f32] mr-0.5 sm:mr-1">·</span>}
                 {lk.ok ? '✓' : ''}
                 <span className="sm:hidden">{lk.short}</span>
                 <span className="hidden sm:inline">{lk.label}</span>
               </span>
             ))}
           </div>
+        </div>
+
+        {/* Bonus Relics Inline Counter (zero pills) */}
+        <div className="flex items-center justify-between text-[10px] font-ui uppercase tracking-wider text-[#9e917e]">
+          <span>
+            Relics{' '}
+            <span
+              className={`font-mono-hud font-bold tabular-nums ml-0.5 ${
+                hud.bonusChallenges.relicsCollected === hud.bonusChallenges.relicsTotal
+                  ? 'text-[#7fd496]'
+                  : 'text-[#e2b85e]'
+              }`}
+            >
+              {hud.bonusChallenges.relicsCollected}/{hud.bonusChallenges.relicsTotal}
+            </span>
+          </span>
+          <span className={hud.bonusChallenges.ghostRunEligible ? 'text-[#9ab8a0]' : 'text-[#8c7b6a]'}>
+            {hud.bonusChallenges.ghostRunEligible ? 'Ghost Pace' : `Spotted ${hud.timesSpotted}x`}
+          </span>
         </div>
 
         {/* Concise Single-Line Objective Hint */}
@@ -446,6 +467,44 @@ export function HudOverlay({
           onThrow={onThrow}
           onDrop={onDrop}
         />
+      )}
+
+      {/* Non-blocking Jumpscare Flash & Keeper Silhouette Strobe */}
+      {hud.jumpscareFlash > 0.04 && (
+        <div
+          aria-hidden="true"
+          data-testid="jumpscare-flash"
+          className="fixed inset-0 pointer-events-none flex items-center justify-center z-40"
+          style={{
+            opacity: Math.min(0.92, hud.jumpscareFlash * 0.92),
+            background:
+              'radial-gradient(circle at center, rgba(210, 28, 22, 0.34) 0%, rgba(16, 4, 5, 0.88) 72%)',
+          }}
+        >
+          <svg
+            viewBox="0 0 220 220"
+            className="w-64 h-64 sm:w-80 sm:h-80"
+            style={{
+              transform: `scale(${0.92 + (1 - hud.jumpscareFlash) * 0.25})`,
+            }}
+            fill="none"
+          >
+            <path
+              d="M65 205 C62 150 56 122 82 104 C64 88 64 50 85 32 C100 18 122 18 136 32 C156 50 156 88 138 104 C164 122 158 150 155 205 Z"
+              fill="#070506"
+              stroke="#6e1714"
+              strokeWidth="2.5"
+            />
+            <circle cx="94" cy="68" r="7.5" fill="#ff2e24" />
+            <circle cx="126" cy="68" r="7.5" fill="#ff2e24" />
+            <path
+              d="M90 95 Q110 112 130 95"
+              stroke="#a82620"
+              strokeWidth="3.5"
+              strokeLinecap="round"
+            />
+          </svg>
+        </div>
       )}
     </div>
   );

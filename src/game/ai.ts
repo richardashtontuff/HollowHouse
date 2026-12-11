@@ -1,4 +1,5 @@
 import {
+  BASEMENT_STAIR_ZONE,
   FLOOR_1_Y,
   FLOOR_B1_Y,
   GRANNY_RADIUS,
@@ -13,9 +14,12 @@ import {
 import {
   DoorCollisionState,
   angleDiff,
+  getDoorCollider,
   groundHeightAt,
   hasLineOfSight,
+  isUpperFloorAt,
   moveCircleWithCollisions,
+  segmentIntersectsDoor,
 } from './physics';
 import {
   BearTrapState,
@@ -77,15 +81,83 @@ const WAYPOINT_MAP = new Map<string, Waypoint>(
 // block eye-level sight because its bounds do not intersect the sight segment.
 const HOUSE_VISION_OCCLUDERS = [...HOUSE_WALLS, ...HOUSE_OBSTACLES];
 const MAIN_STAIR_WAYPOINT_IDS = new Set(['g_stair_bot', 'stair_mid', 'u_stair_top']);
+const CELLAR_STAIR_WAYPOINT_IDS = new Set([
+  'b_stair_top',
+  'b_stair_entry',
+  'b_stair_mid',
+  'b_cellar_foot',
+]);
+const STAIR_ANCHOR_IDS = new Set([
+  'g_stair_bot',
+  'stair_mid',
+  'u_stair_top',
+  'b_stair_top',
+  'b_stair_entry',
+  'b_stair_mid',
+  'b_cellar_foot',
+]);
 
-function isOnMainStairFlight(x: number, z: number): boolean {
+// Map doorway threshold pairs to their door IDs so A* prefers already-open doorways.
+const DOOR_EDGE_MAP = new Map<string, string>();
+const DOOR_PAIRS: [string, string, string][] = [
+  ['g_bed_d_e', 'g_bed_d_w', 'door_bedroom'],
+  ['g_parlor_d_s', 'g_parlor_d_n', 'door_parlor_bed'],
+  ['g_kitchen_d_w', 'g_kitchen_d_e', 'door_kitchen'],
+  ['g_study_d_s', 'g_study_d_n', 'door_study'],
+  ['u_master_d_e', 'u_master_d_w', 'door_master'],
+  ['u_attic_d_w', 'u_attic_d_e', 'door_attic'],
+  ['b_stair_top', 'b_stair_entry', 'door_cellar'],
+  ['g_guest_d_e', 'g_cons_d_w', 'door_conservatory'],
+  ['g_ncloister_lib_e', 'g_lib_d_w', 'door_library'],
+  ['g_kitchen_pantry_w', 'g_pantry_d_e', 'door_pantry'],
+  ['u_master_nursery_e', 'u_nursery_d_w', 'door_nursery'],
+  ['u_attic_belfry_w', 'u_belfry_d_e', 'door_belfry'],
+];
+for (const [a, b, doorId] of DOOR_PAIRS) {
+  DOOR_EDGE_MAP.set(`${a}->${b}`, doorId);
+  DOOR_EDGE_MAP.set(`${b}->${a}`, doorId);
+}
+
+function isOnMainStairFlight(x: number, y: number, z: number): boolean {
   const margin = GRANNY_RADIUS;
-  return (
-    x >= STAIR_ZONE.minX - margin &&
-    x <= STAIR_ZONE.maxX + margin &&
-    z >= STAIR_ZONE.topZ - margin &&
-    z <= STAIR_ZONE.bottomZ + margin
+  if (
+    x < STAIR_ZONE.minX - margin ||
+    x > STAIR_ZONE.maxX + margin ||
+    z < STAIR_ZONE.topZ - margin ||
+    z > STAIR_ZONE.bottomZ + margin
+  ) {
+    return false;
+  }
+  const t = Math.max(
+    0,
+    Math.min(1, (STAIR_ZONE.bottomZ - z) / (STAIR_ZONE.bottomZ - STAIR_ZONE.topZ)),
   );
+  const expectedY = t * FLOOR_1_Y;
+  return y >= -0.05 && Math.abs(y - expectedY) <= 0.85;
+}
+
+function isOnCellarStairFlight(x: number, y: number, z: number): boolean {
+  const margin = GRANNY_RADIUS;
+  const cellarMinZ = Math.min(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+  const cellarMaxZ = Math.max(BASEMENT_STAIR_ZONE.topZ, BASEMENT_STAIR_ZONE.bottomZ);
+  if (
+    x < BASEMENT_STAIR_ZONE.minX - margin ||
+    x > BASEMENT_STAIR_ZONE.maxX + margin ||
+    z < cellarMinZ - margin ||
+    z > cellarMaxZ + margin
+  ) {
+    return false;
+  }
+  const t = Math.max(
+    0,
+    Math.min(
+      1,
+      (z - BASEMENT_STAIR_ZONE.topZ) /
+        (BASEMENT_STAIR_ZONE.bottomZ - BASEMENT_STAIR_ZONE.topZ),
+    ),
+  );
+  const expectedY = t * FLOOR_B1_Y;
+  return y <= 0.15 && y >= FLOOR_B1_Y - 0.15 && Math.abs(y - expectedY) <= 0.85;
 }
 
 function isWaypointAccessible(wp: Waypoint, lockedDoorIds?: Set<string>): boolean {
@@ -117,6 +189,18 @@ export function createInitialGrannyState(): GrannyAIState {
     lastProgressX: GRANNY_SPAWN.x,
     lastProgressZ: GRANNY_SPAWN.z,
     nudgeSign: 1,
+    recentPatrolIds: ['g_parlor_c'],
+    lastKnownPlayerPos: null,
+    lastKnownPlayerVel: null,
+    searchSweepIndex: 0,
+    stuckAnchorX: GRANNY_SPAWN.x,
+    stuckAnchorY: GRANNY_SPAWN.y,
+    stuckAnchorZ: GRANNY_SPAWN.z,
+    stuckDwellTimer: 0,
+    stuckRecoveryCount: 0,
+    stuckBypassTimer: 0,
+    recentClosedDoorId: null,
+    recentClosedDoorTimer: 0,
   };
 }
 
@@ -143,21 +227,24 @@ export function findNearestWaypoint(
   blockedDoorIds?: Set<string>,
 ): Waypoint {
   const floor: -1 | 0 | 1 = y < -1.8 ? -1 : y >= FLOOR_1_Y * 0.5 ? 1 : 0;
-  const onMainStairFlight = isOnMainStairFlight(x, z);
+  const onMainStairFlight = isOnMainStairFlight(x, y, z);
+  const onCellarStairFlight = !onMainStairFlight && isOnCellarStairFlight(x, y, z);
   let best: Waypoint = WAYPOINT_MAP.get(GRANNY_SPAWN.waypointId) ?? HOUSE_WAYPOINTS[0];
   let bestScore = Infinity;
 
   for (let i = 0; i < HOUSE_WAYPOINTS.length; i++) {
     const wp = HOUSE_WAYPOINTS[i];
     if (!isWaypointAccessible(wp, blockedDoorIds)) continue;
-    // The upper half of the ramp is high enough to look like floor 1, but it is
-    // still physically inside the stairwell. Keep it attached to stair nodes so
-    // A* routes to the top landing instead of cutting through the safety railing.
+    // Keep actors inside either stairwell bound to that flight's waypoints so
+    // they never snap across floors or cut through stairwell railings.
     if (onMainStairFlight && !MAIN_STAIR_WAYPOINT_IDS.has(wp.id)) continue;
+    if (onCellarStairFlight && !CELLAR_STAIR_WAYPOINT_IDS.has(wp.id)) continue;
 
     const dx = wp.x - x;
     const dz = wp.z - z;
-    const floorPenalty = onMainStairFlight ? 0 : wp.floor === floor ? 0 : 180;
+    const dy = wp.y - y;
+    const floorPenalty =
+      onMainStairFlight || onCellarStairFlight ? dy * dy * 0.35 : wp.floor === floor ? 0 : 180;
     const score = dx * dx + dz * dz + floorPenalty;
     if (score < bestScore) {
       bestScore = score;
@@ -169,12 +256,14 @@ export function findNearestWaypoint(
 
 /**
  * Weighted A* shortest path over the multi-floor house waypoint graph.
- * Generically respects `requiresUnlockedDoorId` so Granny never routes into sealed rooms.
+ * Generically respects `requiresUnlockedDoorId` so Granny never routes into sealed rooms,
+ * and subtly prefers open doorways over closed doors.
  */
 export function findWaypointPath(
   startId: string,
   goalId: string,
   lockedDoors: Set<string> = new Set(),
+  closedDoors?: Set<string>,
 ): string[] {
   if (startId === goalId) return [goalId];
   const startWp = WAYPOINT_MAP.get(startId);
@@ -221,11 +310,17 @@ export function findWaypointPath(
       const nextWp = WAYPOINT_MAP.get(nextId);
       if (!nextWp || !isWaypointAccessible(nextWp, lockedDoors)) continue;
 
-      const stepCost = Math.hypot(
+      let stepCost = Math.hypot(
         nextWp.x - currentWp.x,
         (nextWp.y - currentWp.y) * 1.45,
         nextWp.z - currentWp.z,
       );
+      if (closedDoors && closedDoors.size > 0) {
+        const edgeDoor = DOOR_EDGE_MAP.get(`${currentId}->${nextId}`);
+        if (edgeDoor && closedDoors.has(edgeDoor)) {
+          stepCost += 2.4;
+        }
+      }
       const tentativeG = currentG + stepCost;
       if (tentativeG < (gScore.get(nextId) ?? Infinity)) {
         cameFrom.set(nextId, currentId);
@@ -238,23 +333,209 @@ export function findWaypointPath(
   return [startId];
 }
 
+function hasWalkableSegment(
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  bz: number,
+  doors: DoorCollisionState[],
+): boolean {
+  if (
+    isOnMainStairFlight(ax, ay, az) ||
+    isOnMainStairFlight(bx, ay, bz) ||
+    isOnCellarStairFlight(ax, ay, az) ||
+    isOnCellarStairFlight(bx, ay, bz)
+  ) {
+    return false;
+  }
+
+  const dx = bx - ax;
+  const dz = bz - az;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.05) return true;
+
+  // Never shortcut across upper-floor stairwell openings.
+  if (ay >= FLOOR_1_Y * 0.5) {
+    for (const t of [0.2, 0.4, 0.6, 0.8]) {
+      if (!isUpperFloorAt(ax + dx * t, az + dz * t)) return false;
+    }
+  }
+
+  const perpX = (-dz / dist) * (GRANNY_RADIUS + 0.08);
+  const perpZ = (dx / dist) * (GRANNY_RADIUS + 0.08);
+
+  // Test both lower-body height (tables, chests, benches) and upper-body height.
+  for (const hOffset of [0.55, 1.15]) {
+    const checkY = ay + hOffset;
+    if (!hasLineOfSight(ax, checkY, az, bx, checkY, bz, HOUSE_COLLIDERS, doors)) {
+      return false;
+    }
+    if (
+      !hasLineOfSight(
+        ax + perpX,
+        checkY,
+        az + perpZ,
+        bx + perpX,
+        checkY,
+        bz + perpZ,
+        HOUSE_COLLIDERS,
+        doors,
+      )
+    ) {
+      return false;
+    }
+    if (
+      !hasLineOfSight(
+        ax - perpX,
+        checkY,
+        az - perpZ,
+        bx - perpX,
+        checkY,
+        bz - perpZ,
+        HOUSE_COLLIDERS,
+        doors,
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasWalkableClearance(
+  a: Waypoint,
+  b: Waypoint,
+  doors: DoorCollisionState[],
+): boolean {
+  if (a.floor !== b.floor || Math.abs(a.y - b.y) > 0.35) return false;
+  return hasWalkableSegment(a.x, a.y, a.z, b.x, b.z, doors);
+}
+
+/**
+ * Drops a trailing behind-the-actor anchor waypoint when the actor has already
+ * moved past it toward the next node with unobstructed walking clearance.
+ */
+function pruneLeadingWaypoint(
+  ai: GrannyAIState,
+  pathIds: string[],
+  doors: DoorCollisionState[],
+): string[] {
+  if (pathIds.length < 2) return pathIds;
+  if (isOnMainStairFlight(ai.x, ai.y, ai.z) || isOnCellarStairFlight(ai.x, ai.y, ai.z)) {
+    return pathIds;
+  }
+  const result = [...pathIds];
+  while (result.length >= 2) {
+    const w0 = WAYPOINT_MAP.get(result[0]);
+    const w1 = WAYPOINT_MAP.get(result[1]);
+    if (!w0 || !w1) break;
+    if (STAIR_ANCHOR_IDS.has(w0.id)) break;
+    if (w0.floor !== w1.floor || Math.abs(w0.y - w1.y) > 0.35) break;
+    if (Math.abs(ai.y - w0.y) > 0.45) break;
+
+    const segX = w1.x - w0.x;
+    const segZ = w1.z - w0.z;
+    const toAiX = ai.x - w0.x;
+    const toAiZ = ai.z - w0.z;
+    const distToW0 = Math.hypot(toAiX, toAiZ);
+    const pastW0 = toAiX * segX + toAiZ * segZ > 0;
+
+    if (!pastW0 && distToW0 > 0.85) break;
+    if (!hasWalkableSegment(ai.x, ai.y, ai.z, w1.x, w1.z, doors)) break;
+    result.shift();
+  }
+  return result;
+}
+
+/**
+ * Applies string-pulling line-of-sight smoothing on same-floor waypoint segments
+ * while keeping stair transitions and closed doorways anchored.
+ */
+export function smoothWaypointPath(
+  pathIds: string[],
+  doors: DoorCollisionState[],
+): string[] {
+  if (pathIds.length <= 2) return [...pathIds];
+  const smoothed: string[] = [pathIds[0]];
+  let i = 0;
+  while (i < pathIds.length - 1) {
+    const wpA = WAYPOINT_MAP.get(pathIds[i]);
+    if (!wpA || STAIR_ANCHOR_IDS.has(wpA.id)) {
+      i++;
+      smoothed.push(pathIds[i]);
+      continue;
+    }
+
+    let nextIdx = i + 1;
+    for (let j = pathIds.length - 1; j > i + 1; j--) {
+      const wpB = WAYPOINT_MAP.get(pathIds[j]);
+      if (!wpB || wpB.floor !== wpA.floor) continue;
+      // Do not skip over an intermediate stair or floor-transition anchor
+      let crossesTransition = false;
+      for (let k = i + 1; k < j; k++) {
+        const mid = WAYPOINT_MAP.get(pathIds[k]);
+        if (!mid || mid.floor !== wpA.floor || STAIR_ANCHOR_IDS.has(mid.id)) {
+          crossesTransition = true;
+          break;
+        }
+      }
+      if (crossesTransition) continue;
+
+      if (hasWalkableClearance(wpA, wpB, doors)) {
+        nextIdx = j;
+        break;
+      }
+    }
+    smoothed.push(pathIds[nextIdx]);
+    i = nextIdx;
+  }
+  return smoothed;
+}
+
 function pickPatrolWaypoint(
   currentId: string,
   elapsed: number,
   walkDistance: number,
   lockedDoorIds: Set<string>,
+  recentIds: readonly string[] = [],
 ): Waypoint {
-  const candidates = HOUSE_WAYPOINTS.filter(
+  const recentSet = new Set(recentIds);
+  const currentWp = WAYPOINT_MAP.get(currentId);
+  const allAccessible = HOUSE_WAYPOINTS.filter(
     (w) => w.id !== currentId && isWaypointAccessible(w, lockedDoorIds),
   );
-  if (candidates.length === 0) {
-    return WAYPOINT_MAP.get(currentId) ?? HOUSE_WAYPOINTS[0];
+  const fresh = allAccessible.filter((w) => !recentSet.has(w.id));
+  const pool = fresh.length > 0 ? fresh : allAccessible;
+  if (pool.length === 0) {
+    return currentWp ?? HOUSE_WAYPOINTS[0];
+  }
+  // Balance floor traversal: occasionally pick another floor so Granny stalks basement, ground, and upper wings.
+  const floorCycle = Math.floor(walkDistance / 22 + recentIds.length) % 4;
+  let candidates = pool;
+  if (currentWp) {
+    const targetFloor: -1 | 0 | 1 | null =
+      floorCycle === 1 ? 0 : floorCycle === 2 ? 1 : floorCycle === 3 ? -1 : null;
+    if (targetFloor !== null) {
+      const floorMatches = pool.filter((w) => w.floor === targetFloor);
+      if (floorMatches.length > 0) candidates = floorMatches;
+    }
   }
   const idx = Math.floor(
-    (((elapsed * 7.3 + walkDistance * 1.9) % candidates.length) + candidates.length) %
+    (((elapsed * 7.3 + walkDistance * 1.9 + recentIds.length * 3.7) % candidates.length) +
+      candidates.length) %
       candidates.length,
   );
   return candidates[idx] ?? candidates[0];
+}
+
+function recordPatrolVisit(ai: GrannyAIState, wpId: string): void {
+  const list = ai.recentPatrolIds ?? [];
+  if (list[list.length - 1] !== wpId) {
+    list.push(wpId);
+    if (list.length > 14) list.shift();
+  }
+  ai.recentPatrolIds = list;
 }
 
 export interface GrannyTickInput {
@@ -275,8 +556,109 @@ export interface GrannyTickInput {
 export interface GrannyTickResult {
   hitPlayer: boolean;
   openedDoorId: string | null;
+  closedDoorId: string | null;
   placedTrap: BearTrapState | null;
   eventCue: 'none' | 'heard_noise' | 'spotted' | 'windup' | 'swing' | 'stunned';
+}
+
+function findBlockingDoorForAI(
+  aiX: number,
+  aiY: number,
+  aiZ: number,
+  dirX: number,
+  dirZ: number,
+  doors: DoorCollisionState[],
+): DoorCollisionState | null {
+  let bestDoor: DoorCollisionState | null = null;
+  let bestDist = Infinity;
+  const lookAheadX = aiX + dirX * 1.45;
+  const lookAheadZ = aiZ + dirZ * 1.45;
+  for (let i = 0; i < doors.length; i++) {
+    const d = doors[i];
+    if (d.locked) continue;
+    const doorY = d.def.floor === 1 ? FLOOR_1_Y : d.def.floor === -1 ? FLOOR_B1_Y : 0;
+    if (Math.abs(aiY - doorY) >= 1.5) continue;
+    const c = getDoorCollider(d);
+    const perpX = -c.axisZ;
+    const perpZ = c.axisX;
+    const dx = aiX - c.centerX;
+    const dz = aiZ - c.centerZ;
+    const localX = dx * c.axisX + dz * c.axisZ;
+    const localZ = dx * perpX + dz * perpZ;
+    const clampedX = Math.max(-c.halfWidth, Math.min(localX, c.halfWidth));
+    const clampedZ = Math.max(-c.halfThickness, Math.min(localZ, c.halfThickness));
+    const leafDist = Math.hypot(localX - clampedX, localZ - clampedZ);
+    const blocksRay = segmentIntersectsDoor(
+      aiX,
+      aiY + 1.05,
+      aiZ,
+      lookAheadX,
+      aiY + 1.05,
+      lookAheadZ,
+      c,
+    );
+    if ((leafDist <= GRANNY_RADIUS + 0.42 || blocksRay) && leafDist < bestDist) {
+      bestDist = leafDist;
+      bestDoor = d;
+    }
+  }
+  return bestDoor;
+}
+
+function tryOffsetAroundObstacle(
+  ai: GrannyAIState,
+  nx: number,
+  nz: number,
+  doors: DoorCollisionState[],
+): boolean {
+  const perpX = -nz;
+  const perpZ = nx;
+  const sign = ai.nudgeSign >= 0 ? 1 : -1;
+  const candidates: [number, number][] = [
+    [perpX * sign * 0.72, perpZ * sign * 0.72],
+    [-perpX * sign * 0.72, -perpZ * sign * 0.72],
+    [-nx * 0.48 + perpX * sign * 0.68, -nz * 0.48 + perpZ * sign * 0.68],
+    [-nx * 0.48 - perpX * sign * 0.68, -nz * 0.48 - perpZ * sign * 0.68],
+    [perpX * sign * 1.15, perpZ * sign * 1.15],
+    [-nx * 0.85, -nz * 0.85],
+  ];
+
+  let bestX = ai.x;
+  let bestZ = ai.z;
+  let bestY = ai.y;
+  let bestDisp = 0.2;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const [ox, oz] = candidates[i];
+    const resolved = moveCircleWithCollisions(
+      ai.x,
+      ai.z,
+      ai.x + ox,
+      ai.z + oz,
+      ai.y,
+      GRANNY_RADIUS,
+      HOUSE_COLLIDERS,
+      doors,
+    );
+    const disp = Math.hypot(resolved.x - ai.x, resolved.z - ai.z);
+    if (disp <= bestDisp) continue;
+    const candY = groundHeightAt(resolved.x, resolved.z, ai.y);
+    if (Math.abs(candY - ai.y) > 0.65) continue;
+    if (ai.y >= FLOOR_1_Y * 0.75 && !isUpperFloorAt(resolved.x, resolved.z)) continue;
+    bestDisp = disp;
+    bestX = resolved.x;
+    bestZ = resolved.z;
+    bestY = candY;
+  }
+
+  if (bestDisp > 0.2 && (bestX !== ai.x || bestZ !== ai.z)) {
+    ai.x = bestX;
+    ai.z = bestZ;
+    ai.y = bestY;
+    ai.walkDistance += bestDisp;
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -291,12 +673,22 @@ export function stepGrannyAI(
   const result: GrannyTickResult = {
     hitPlayer: false,
     openedDoorId: null,
+    closedDoorId: null,
     placedTrap: null,
     eventCue: 'none',
   };
 
   if (ai.attackCooldown > 0) {
     ai.attackCooldown = Math.max(0, ai.attackCooldown - input.dt);
+  }
+  if ((ai.stuckBypassTimer ?? 0) > 0) {
+    ai.stuckBypassTimer = Math.max(0, (ai.stuckBypassTimer ?? 0) - input.dt);
+  }
+  if ((ai.recentClosedDoorTimer ?? 0) > 0) {
+    ai.recentClosedDoorTimer = Math.max(0, (ai.recentClosedDoorTimer ?? 0) - input.dt);
+    if (ai.recentClosedDoorTimer <= 0) {
+      ai.recentClosedDoorId = null;
+    }
   }
 
   // Handle Stunned Recovery State before perception or movement
@@ -311,10 +703,16 @@ export function stepGrannyAI(
     return result;
   }
 
-  // Collect locked door IDs for pathfinding awareness
+  // Collect locked and closed door IDs for pathfinding awareness
   const lockedDoorIds = new Set<string>();
+  const closedDoorIds = new Set<string>();
   for (let i = 0; i < input.doors.length; i++) {
-    if (input.doors[i].locked) lockedDoorIds.add(input.doors[i].def.id);
+    const d = input.doors[i];
+    if (d.locked) lockedDoorIds.add(d.def.id);
+    else if (d.openAmount < 0.55) closedDoorIds.add(d.def.id);
+  }
+  if (ai.recentClosedDoorId) {
+    closedDoorIds.add(ai.recentClosedDoorId);
   }
 
   // 1. Check Vision / Line of Sight to player
@@ -374,14 +772,34 @@ export function stepGrannyAI(
         ai.stateTimer = 8.5;
         const startWp = findNearestWaypoint(ai.x, ai.y, ai.z, lockedDoorIds);
         const goalWp = findNearestWaypoint(n.x, n.y, n.z, lockedDoorIds);
-        ai.path = findWaypointPath(startWp.id, goalWp.id, lockedDoorIds);
+        ai.path = pruneLeadingWaypoint(
+          ai,
+          smoothWaypointPath(
+            findWaypointPath(startWp.id, goalWp.id, lockedDoorIds, closedDoorIds),
+            input.doors,
+          ),
+          input.doors,
+        );
         result.eventCue = 'heard_noise';
       }
     }
   }
 
-  // 3. State Transitions
+  // 3. State Transitions & Predictive Velocity Tracking
   if (canSeePlayer) {
+    const prev = ai.lastKnownPlayerPos;
+    if (prev && input.dt > 1e-4) {
+      const vx = Math.max(-7, Math.min(7, (input.playerX - prev.x) / input.dt));
+      const vz = Math.max(-7, Math.min(7, (input.playerZ - prev.z) / input.dt));
+      const oldV = ai.lastKnownPlayerVel ?? { x: vx, z: vz };
+      const blend = Math.min(1, input.dt * 6);
+      ai.lastKnownPlayerVel = {
+        x: oldV.x + (vx - oldV.x) * blend,
+        z: oldV.z + (vz - oldV.z) * blend,
+      };
+    }
+    ai.lastKnownPlayerPos = { x: input.playerX, y: input.playerY, z: input.playerZ };
+
     if (!ai.spottedPlayer) {
       ai.spottedPlayer = true;
       if (ai.behavior !== 'windup' && ai.behavior !== 'attack') {
@@ -457,13 +875,18 @@ export function stepGrannyAI(
     if (ai.stateTimer <= 0) {
       ai.behavior = canSeePlayer ? 'chase' : 'search';
       ai.stateTimer = 3.5;
+      ai.path = [];
     }
   } else if (ai.behavior === 'chase') {
     if (canSeePlayer) {
       const canDirectlyPursue =
+        (ai.stuckBypassTimer ?? 0) <= 0 &&
         Math.abs(dyToP) < 1.6 &&
-        !isOnMainStairFlight(ai.x, ai.z) &&
-        !isOnMainStairFlight(input.playerX, input.playerZ);
+        !isOnMainStairFlight(ai.x, ai.y, ai.z) &&
+        !isOnMainStairFlight(input.playerX, input.playerY, input.playerZ) &&
+        !isOnCellarStairFlight(ai.x, ai.y, ai.z) &&
+        !isOnCellarStairFlight(input.playerX, input.playerY, input.playerZ) &&
+        hasWalkableSegment(ai.x, ai.y, ai.z, chaseTargetX, chaseTargetZ, input.doors);
       if (canDirectlyPursue) {
         moveTargetX = chaseTargetX;
         moveTargetZ = chaseTargetZ;
@@ -475,8 +898,18 @@ export function stepGrannyAI(
           input.playerZ,
           lockedDoorIds,
         );
-        if (ai.path.length === 0 || ai.path[ai.path.length - 1] !== goalWp.id) {
-          ai.path = findWaypointPath(startWp.id, goalWp.id, lockedDoorIds);
+        if (
+          ai.path.length === 0 ||
+          ((ai.stuckBypassTimer ?? 0) <= 0 && ai.path[ai.path.length - 1] !== goalWp.id)
+        ) {
+          ai.path = pruneLeadingWaypoint(
+            ai,
+            smoothWaypointPath(
+              findWaypointPath(startWp.id, goalWp.id, lockedDoorIds, closedDoorIds),
+              input.doors,
+            ),
+            input.doors,
+          );
         }
         const nextWp = WAYPOINT_MAP.get(ai.path[0] ?? startWp.id) ?? goalWp;
         moveTargetX = nextWp.x;
@@ -493,31 +926,52 @@ export function stepGrannyAI(
       }
     } else {
       ai.stateTimer -= input.dt;
+      const anchorPos = ai.lastKnownPlayerPos ?? {
+        x: input.playerX,
+        y: input.playerY,
+        z: input.playerZ,
+      };
+      const vel = ai.lastKnownPlayerVel;
+      const leadSec = vel ? 0.85 : 0;
+      const predX = anchorPos.x + (vel ? Math.max(-3.0, Math.min(3.0, vel.x * leadSec)) : 0);
+      const predZ = anchorPos.z + (vel ? Math.max(-3.0, Math.min(3.0, vel.z * leadSec)) : 0);
       const startWp = findNearestWaypoint(ai.x, ai.y, ai.z, lockedDoorIds);
       const goalWp = findNearestWaypoint(
-        input.playerX,
-        input.playerY,
-        input.playerZ,
+        predX,
+        anchorPos.y,
+        predZ,
         lockedDoorIds,
       );
-      if (ai.path.length === 0 || ai.path[ai.path.length - 1] !== goalWp.id) {
-        ai.path = findWaypointPath(startWp.id, goalWp.id, lockedDoorIds);
+      if (
+        ai.path.length === 0 ||
+        ((ai.stuckBypassTimer ?? 0) <= 0 && ai.path[ai.path.length - 1] !== goalWp.id)
+      ) {
+        ai.path = pruneLeadingWaypoint(
+          ai,
+          smoothWaypointPath(
+            findWaypointPath(startWp.id, goalWp.id, lockedDoorIds, closedDoorIds),
+            input.doors,
+          ),
+          input.doors,
+        );
       }
       const nextWp = WAYPOINT_MAP.get(ai.path[0] ?? goalWp.id) ?? goalWp;
       moveTargetX = nextWp.x;
       moveTargetZ = nextWp.z;
-      moveSpeed = cfg.chaseSpeed * 0.9;
+      moveSpeed = cfg.chaseSpeed * 0.92;
       if (Math.hypot(nextWp.x - ai.x, nextWp.z - ai.z) < 0.9) {
         if (ai.path.length > 1) {
           ai.path.shift();
         } else {
           ai.behavior = 'search';
-          ai.stateTimer = 3.2;
+          ai.stateTimer = 3.6;
+          ai.path = [];
         }
       }
       if (ai.stateTimer <= 0) {
         ai.behavior = 'search';
-        ai.stateTimer = 3.0;
+        ai.stateTimer = 3.4;
+        ai.path = [];
       }
     }
   } else if (ai.behavior === 'investigate') {
@@ -540,22 +994,66 @@ export function stepGrannyAI(
         moveSpeed = cfg.investigateSpeed;
       } else {
         ai.behavior = 'search';
-        ai.stateTimer = 3.0;
+        ai.stateTimer = 3.2;
+        ai.path = [];
       }
     }
     if (ai.stateTimer <= 0) {
       ai.behavior = 'patrol';
       ai.investigatePos = null;
+      ai.lastKnownPlayerPos = null;
+      ai.lastKnownPlayerVel = null;
     }
   } else if (ai.behavior === 'search') {
     ai.stateTimer -= input.dt;
-    ai.yaw += Math.sin(input.elapsed * 2.4) * input.dt * 1.4;
+    if (ai.path.length === 0) {
+      const curWp = findNearestWaypoint(ai.x, ai.y, ai.z, lockedDoorIds);
+      const accessibleNeighbors = curWp.neighbors
+        .map((id) => WAYPOINT_MAP.get(id))
+        .filter((w): w is Waypoint => Boolean(w && isWaypointAccessible(w, lockedDoorIds)));
+      if (accessibleNeighbors.length > 0) {
+        const sweepIdx = ((ai.searchSweepIndex ?? 0) + 1) % accessibleNeighbors.length;
+        ai.searchSweepIndex = sweepIdx;
+        ai.path = pruneLeadingWaypoint(
+          ai,
+          [curWp.id, accessibleNeighbors[sweepIdx].id],
+          input.doors,
+        );
+      }
+    }
+    const sweepWp = ai.path.length > 0 ? WAYPOINT_MAP.get(ai.path[0]) : undefined;
+    if (sweepWp) {
+      moveTargetX = sweepWp.x;
+      moveTargetZ = sweepWp.z;
+      moveSpeed = cfg.patrolSpeed * 0.85;
+      if (Math.hypot(sweepWp.x - ai.x, sweepWp.z - ai.z) < 0.85) {
+        ai.path.shift();
+      }
+    } else {
+      ai.yaw += Math.sin(input.elapsed * 2.4) * input.dt * 1.4;
+    }
     if (ai.stateTimer <= 0) {
       ai.behavior = 'patrol';
+      ai.lastKnownPlayerPos = null;
+      ai.lastKnownPlayerVel = null;
       const curWp = findNearestWaypoint(ai.x, ai.y, ai.z, lockedDoorIds);
-      const pick = pickPatrolWaypoint(curWp.id, input.elapsed, ai.walkDistance, lockedDoorIds);
+      const pick = pickPatrolWaypoint(
+        curWp.id,
+        input.elapsed,
+        ai.walkDistance,
+        lockedDoorIds,
+        ai.recentPatrolIds,
+      );
       ai.targetWaypointId = pick.id;
-      ai.path = findWaypointPath(curWp.id, pick.id, lockedDoorIds);
+      recordPatrolVisit(ai, pick.id);
+      ai.path = pruneLeadingWaypoint(
+        ai,
+        smoothWaypointPath(
+          findWaypointPath(curWp.id, pick.id, lockedDoorIds, closedDoorIds),
+          input.doors,
+        ),
+        input.doors,
+      );
     }
   } else {
     // PATROL
@@ -570,9 +1068,18 @@ export function stepGrannyAI(
           input.elapsed,
           ai.walkDistance,
           lockedDoorIds,
+          ai.recentPatrolIds,
         );
         ai.targetWaypointId = targetWp.id;
-        ai.path = findWaypointPath(curWp.id, targetWp.id, lockedDoorIds);
+        recordPatrolVisit(ai, targetWp.id);
+        ai.path = pruneLeadingWaypoint(
+          ai,
+          smoothWaypointPath(
+            findWaypointPath(curWp.id, targetWp.id, lockedDoorIds, closedDoorIds),
+            input.doors,
+          ),
+          input.doors,
+        );
       }
 
       const nextWp = WAYPOINT_MAP.get(ai.path[0]);
@@ -583,7 +1090,7 @@ export function stepGrannyAI(
         if (Math.hypot(nextWp.x - ai.x, nextWp.z - ai.z) < 0.85) {
           ai.path.shift();
           if (ai.path.length === 0) {
-            ai.patrolPauseTimer = 1.1;
+            ai.patrolPauseTimer = 1.0;
           }
         }
       }
@@ -610,19 +1117,19 @@ export function stepGrannyAI(
 
       const step = Math.min(mdist, moveSpeed * input.dt);
 
-      // Open any unlocked closed door within reach across all 3 floors
+      // Open the nearest unlocked closed or partially ajar door she walks up to (unless just closed to clear an obstruction)
+      let closestClosedDoorDist = Infinity;
       for (let i = 0; i < input.doors.length; i++) {
         const d = input.doors[i];
-        if (d.locked || d.openAmount > 0.55) continue;
+        if (d.locked || d.openAmount > 0.88 || d.def.id === ai.recentClosedDoorId) continue;
         const doorMidX =
           d.def.axis === 'x' ? d.def.hingeX + d.def.width * 0.5 * d.def.dir : d.def.hingeX;
         const doorMidZ =
           d.def.axis === 'z' ? d.def.hingeZ + d.def.width * 0.5 * d.def.dir : d.def.hingeZ;
         const doorY = d.def.floor === 1 ? FLOOR_1_Y : d.def.floor === -1 ? FLOOR_B1_Y : 0;
-        if (
-          Math.abs(ai.y - doorY) < 1.5 &&
-          Math.hypot(doorMidX - ai.x, doorMidZ - ai.z) < 2.3
-        ) {
+        const doorDist = Math.hypot(doorMidX - ai.x, doorMidZ - ai.z);
+        if (Math.abs(ai.y - doorY) < 1.5 && doorDist < 2.3 && doorDist < closestClosedDoorDist) {
+          closestClosedDoorDist = doorDist;
           result.openedDoorId = d.def.id;
         }
       }
@@ -646,7 +1153,7 @@ export function stepGrannyAI(
       ai.y = groundHeightAt(ai.x, ai.z, ai.y);
       ai.walkDistance += movedDist;
 
-      // Track stuck progress & flip detour/repath when obstructed
+      // Short-window corner nudge
       ai.stuckTimer += input.dt;
       if (ai.stuckTimer >= 0.45) {
         const progress = Math.hypot(ai.x - ai.lastProgressX, ai.z - ai.lastProgressZ);
@@ -659,14 +1166,93 @@ export function stepGrannyAI(
           ai.stuckTimer = 0;
           ai.lastProgressX = ai.x;
           ai.lastProgressZ = ai.z;
+        }
+      }
+
+      // True same-position dwell check: catches oscillating/pinched loops that fool short progress checks.
+      const anchorX = ai.stuckAnchorX ?? ai.x;
+      const anchorY = ai.stuckAnchorY ?? ai.y;
+      const anchorZ = ai.stuckAnchorZ ?? ai.z;
+      const anchorDisp = Math.hypot(ai.x - anchorX, ai.z - anchorZ, (ai.y - anchorY) * 1.5);
+      if (anchorDisp >= 0.75) {
+        ai.stuckAnchorX = ai.x;
+        ai.stuckAnchorY = ai.y;
+        ai.stuckAnchorZ = ai.z;
+        ai.stuckDwellTimer = 0;
+        ai.stuckRecoveryCount = 0;
+      } else {
+        ai.stuckDwellTimer = (ai.stuckDwellTimer ?? 0) + input.dt;
+        if (ai.stuckDwellTimer >= 1.5) {
+          ai.stuckDwellTimer = 0;
+          ai.stuckRecoveryCount = (ai.stuckRecoveryCount ?? 0) + 1;
+          ai.stuckBypassTimer = 2.0;
+          ai.nudgeSign *= -1;
+
+          // 1. Diagnose whether an unlocked door (half-open, closed, or open leaf) is blocking her
+          const blockerDoor = findBlockingDoorForAI(ai.x, ai.y, ai.z, nx, nz, input.doors);
+          if (blockerDoor) {
+            if (blockerDoor.openAmount < 0.7 && blockerDoor.def.id !== ai.recentClosedDoorId) {
+              result.openedDoorId = blockerDoor.def.id;
+            } else if (blockerDoor.openAmount >= 0.7) {
+              result.closedDoorId = blockerDoor.def.id;
+              result.openedDoorId = null;
+              ai.recentClosedDoorId = blockerDoor.def.id;
+              ai.recentClosedDoorTimer = 2.6;
+              closedDoorIds.add(blockerDoor.def.id);
+            }
+          }
+
+          // 2. Offset laterally/diagonally around the obstacle using collision-safe stepping
+          tryOffsetAroundObstacle(ai, nx, nz, input.doors);
+
+          ai.stuckAnchorX = ai.x;
+          ai.stuckAnchorY = ai.y;
+          ai.stuckAnchorZ = ai.z;
+          ai.lastProgressX = ai.x;
+          ai.lastProgressZ = ai.z;
+
+          // 3. Recompute a clean route (or abandon a trapped target after repeated stalls)
           const curWp = findNearestWaypoint(ai.x, ai.y, ai.z, lockedDoorIds);
-          const newGoal = pickPatrolWaypoint(
-            curWp.id,
-            input.elapsed + 3.1,
-            ai.walkDistance + 5,
-            lockedDoorIds,
-          );
-          ai.path = findWaypointPath(curWp.id, newGoal.id, lockedDoorIds);
+          if (ai.stuckRecoveryCount >= 2 || ai.behavior === 'patrol' || ai.behavior === 'search') {
+            if (ai.stuckRecoveryCount >= 2 && ai.behavior !== 'patrol') {
+              ai.behavior = 'patrol';
+              ai.investigatePos = null;
+              ai.lastKnownPlayerPos = null;
+              ai.lastKnownPlayerVel = null;
+            }
+            const newGoal = pickPatrolWaypoint(
+              curWp.id,
+              input.elapsed + 3.1 * ai.stuckRecoveryCount,
+              ai.walkDistance + 5,
+              lockedDoorIds,
+              ai.recentPatrolIds,
+            );
+            ai.targetWaypointId = newGoal.id;
+            recordPatrolVisit(ai, newGoal.id);
+            ai.path = pruneLeadingWaypoint(
+              ai,
+              smoothWaypointPath(
+                findWaypointPath(curWp.id, newGoal.id, lockedDoorIds, closedDoorIds),
+                input.doors,
+              ),
+              input.doors,
+            );
+          } else {
+            const goalWp = findNearestWaypoint(
+              moveTargetX,
+              ai.y,
+              moveTargetZ,
+              lockedDoorIds,
+            );
+            ai.path = pruneLeadingWaypoint(
+              ai,
+              smoothWaypointPath(
+                findWaypointPath(curWp.id, goalWp.id, lockedDoorIds, closedDoorIds),
+                input.doors,
+              ),
+              input.doors,
+            );
+          }
         }
       }
 
@@ -677,6 +1263,10 @@ export function stepGrannyAI(
     ai.stuckTimer = 0;
     ai.lastProgressX = ai.x;
     ai.lastProgressZ = ai.z;
+    ai.stuckAnchorX = ai.x;
+    ai.stuckAnchorY = ai.y;
+    ai.stuckAnchorZ = ai.z;
+    ai.stuckDwellTimer = 0;
   }
 
   // 6. Occasional Bear Trap placement along flat patrol paths

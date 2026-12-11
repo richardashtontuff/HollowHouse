@@ -66,6 +66,32 @@ export function clampTouchLookDelta(
 }
 
 /**
+ * Filters anomalous browser/iframe pointer-lock warp spikes (> maxRawSpikePx in a single event)
+ * and clamps legitimate mouse movement deltas to eliminate sudden camera head-snaps.
+ */
+export function clampMouseLookDelta(
+  dx: number,
+  dy: number,
+  sensitivity = 0.0024,
+  maxRawSpikePx = 220,
+  maxStepPx = 85,
+): { dYaw: number; dPitch: number; dropped: boolean } {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return { dYaw: 0, dPitch: 0, dropped: true };
+  }
+  if (Math.abs(dx) > maxRawSpikePx || Math.abs(dy) > maxRawSpikePx) {
+    return { dYaw: 0, dPitch: 0, dropped: true };
+  }
+  const safeDx = Math.max(-maxStepPx, Math.min(maxStepPx, dx));
+  const safeDy = Math.max(-maxStepPx, Math.min(maxStepPx, dy));
+  return {
+    dYaw: -safeDx * sensitivity,
+    dPitch: -safeDy * sensitivity,
+    dropped: false,
+  };
+}
+
+/**
  * Returns true when a pointerdown event originates from touch or stylus input,
  * enabling zero-latency multi-touch action triggers alongside an active joystick drag.
  */

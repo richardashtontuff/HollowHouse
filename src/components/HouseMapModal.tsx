@@ -8,6 +8,7 @@ import {
   HOUSE_WALLS,
   INITIAL_BATTERY_PICKUPS,
   INITIAL_LOOSE_PICKUPS,
+  INITIAL_RELIC_PICKUPS,
   ITEM_DEFS,
   STAIR_ZONE,
 } from '../game/levelData';
@@ -55,6 +56,14 @@ const KEY_PROGRESSION_TOOLS: {
     id: 'master_key',
     clearedCheck: (h) => h.escapeLocks.deadboltOpened,
   },
+  {
+    id: 'clock_key',
+    clearedCheck: (h) => h.openedContainerIds.includes('cont_grandfather_clock'),
+  },
+  {
+    id: 'latch_key',
+    clearedCheck: (h) => h.escapeLocks.latchOpened,
+  },
 ];
 
 const ROOM_LABEL_LAYOUT: Record<
@@ -85,6 +94,8 @@ const CONTAINER_LABEL_LAYOUT: Record<
   cont_upper_vent: { dx: 0, dy: 1.25, anchor: 'middle', text: 'Wall Vent' },
   cont_attic_crate: { dx: -0.75, dy: 0.22, anchor: 'end', text: 'Attic Chest' },
   cont_cellar_chest: { dx: 0, dy: -0.92, anchor: 'middle', text: 'Cellar Chest' },
+  cont_attic_display: { dx: -0.75, dy: 0.22, anchor: 'end', text: 'Vitrine Case' },
+  cont_grandfather_clock: { dx: 0, dy: 1.25, anchor: 'middle', text: 'Clock' },
 };
 
 const OBJECTIVE_ROUTE: {
@@ -119,18 +130,24 @@ const OBJECTIVE_ROUTE: {
   },
   {
     title: '6 · Open the master deadbolt',
-    detail: 'Get the Screwdriver from the Parlor Chest. Use it on the Upper Gallery Wall Vent for the Safe Key; open the Study Iron Safe for the Master Key, then use it at the Front Door.',
+    detail: 'Get the Screwdriver from the Parlor Chest. Unscrew the Upper Gallery Wall Vent for the Safe Key; open the Study Iron Safe for the Master Key.',
     isComplete: (h) => h.escapeLocks.deadboltOpened,
   },
   {
-    title: '7 · Escape',
-    detail: 'When cellar power is on and all four locks are cleared, return to the Front Door and press [E].',
+    title: '7 · Unlatch the Sanctum Latch',
+    detail: 'Open the Attic Vitrine Case for the Clockwork Key, wind open the Parlor Grandfather Clock for the Sanctum Latch Key, then use it at the Front Door.',
+    isComplete: (h) => h.escapeLocks.latchOpened,
+  },
+  {
+    title: '8 · Escape the Hollow House',
+    detail: 'When cellar power is on and all five Front Door locks are cleared, open the Front Door and press [E].',
     isComplete: (h) =>
       h.powerRestored &&
       h.escapeLocks.planksRemoved &&
       h.escapeLocks.wireCut &&
       h.escapeLocks.padlockOpened &&
-      h.escapeLocks.deadboltOpened,
+      h.escapeLocks.deadboltOpened &&
+      h.escapeLocks.latchOpened,
   },
 ];
 
@@ -148,6 +165,7 @@ function FloorBlueprint({
   const spots = HIDING_SPOTS.filter((s) => s.floor === floor);
   const looseItems = INITIAL_LOOSE_PICKUPS.filter((p) => p.floor === floor);
   const batteryCells = INITIAL_BATTERY_PICKUPS.filter((b) => b.floor === floor);
+  const relics = INITIAL_RELIC_PICKUPS.filter((rp) => rp.floor === floor);
 
   return (
     <div className="bg-[#11151e] border border-[#4c4338]/80 rounded-md p-2.5 flex flex-col">
@@ -397,7 +415,7 @@ function FloorBlueprint({
                   fontWeight="700"
                 >
                   {d.id === 'door_escape'
-                    ? 'EXIT (4 LOCKS)'
+                    ? 'EXIT (5 LOCKS)'
                     : d.id === 'door_cellar'
                       ? 'Cellar Door'
                       : d.lockedBy === 'study_key'
@@ -463,6 +481,21 @@ function FloorBlueprint({
             strokeWidth="0.09"
           />
         ))}
+
+        {/* Optional Whispering Relics */}
+        {relics.map((rp) => {
+          const collected = hud.bonusChallenges.collectedRelicIds.includes(rp.id);
+          return (
+            <g key={rp.id} transform={`translate(${rp.x}, ${rp.z})`}>
+              <polygon
+                points="0,-0.62 0.2,-0.2 0.62,0 0.2,0.2 0,0.62 -0.2,0.2 -0.62,0 -0.2,-0.2"
+                fill={collected ? '#3c342e' : '#df5248'}
+                stroke={collected ? '#6e655e' : '#fde68a'}
+                strokeWidth="0.1"
+              />
+            </g>
+          );
+        })}
 
         {/* Item Containers */}
         {containers.map((c) => {
@@ -556,7 +589,7 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
 
   const nextObjectiveIndex = OBJECTIVE_ROUTE.findIndex((step) => !step.isComplete(hud));
   const firstObjectiveText = hud.powerRestored
-    ? 'Cellar power is restored. Follow the escape route below to clear the four Front Door locks.'
+    ? 'Cellar power is restored. Follow the escape route below to clear all five Front Door locks.'
     : hud.inventory.includes('breaker_fuse')
       ? 'Fuse secured: take it downstairs to the Cellar Breaker Panel and press [E].'
       : 'FIRST OBJECTIVE: Go upstairs to the Master Bedroom and search the glowing blue Dresser marker for the Breaker Fuse.';
@@ -642,9 +675,13 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
               <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#3ec4d8]" />
               Battery Cell
             </span>
+            <span className="flex items-center gap-1.5">
+              <span className="inline-block w-2.5 h-2.5 rotate-45 bg-[#df5248] border border-[#fde68a]" />
+              Whispering Relic
+            </span>
           </div>
 
-          <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 text-[11px]">
+          <div className="grid grid-cols-5 sm:grid-cols-5 lg:grid-cols-10 gap-1.5 text-[11px]">
             {KEY_PROGRESSION_TOOLS.map((tool) => {
               const inBag = hud.inventory.includes(tool.id);
               const done = tool.clearedCheck(hud);
@@ -670,13 +707,32 @@ export function HouseMapModal({ hud, open, onClose }: HouseMapModalProps) {
         </div>
 
         <section className="mt-3 rounded-md border border-[#4c4338]/80 bg-[#10131a] p-3 font-ui">
-          <div className="mb-2">
-            <h3 className="text-xs font-bold uppercase tracking-widest text-[#e5dcc9]">
-              Step-by-step Escape Route
-            </h3>
-            <p className="mt-1 text-[11px] text-[#a99d8a]">
-              Follow the highlighted next step. The four Front Door locks can be cleared in any order once their tools are found.
-            </p>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-widest text-[#e5dcc9]">
+                Step-by-step Escape Route &amp; Bonus Challenges
+              </h3>
+              <p className="mt-0.5 text-[11px] text-[#a99d8a]">
+                Clear all five Front Door locks in any order. Collect Whispering Relics and evade detection for an S-Rank escape.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold">
+              <span className={hud.bonusChallenges.relicsCollected === hud.bonusChallenges.relicsTotal ? 'text-[#7be39e]' : 'text-[#e2b85e]'}>
+                Relics {hud.bonusChallenges.relicsCollected}/{hud.bonusChallenges.relicsTotal}
+              </span>
+              <span className="text-[#4a3f32]">·</span>
+              <span className={hud.bonusChallenges.ghostRunEligible ? 'text-[#7be39e]' : 'text-[#877b6b]'}>
+                {hud.bonusChallenges.ghostRunEligible ? 'Ghost Pace' : 'Spotted'}
+              </span>
+              <span className="text-[#4a3f32]">·</span>
+              <span className={hud.bonusChallenges.speedRunEligible ? 'text-[#7be39e]' : 'text-[#877b6b]'}>
+                {hud.bonusChallenges.speedRunEligible ? 'Speed Pace (≤5m)' : 'Over 5m'}
+              </span>
+              <span className="text-[#4a3f32]">·</span>
+              <span className={hud.bonusChallenges.nightOneEligible ? 'text-[#7be39e]' : 'text-[#877b6b]'}>
+                {hud.bonusChallenges.nightOneEligible ? 'Night 1' : `Night ${hud.day}`}
+              </span>
+            </div>
           </div>
           <ol className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
             {OBJECTIVE_ROUTE.map((step, index) => {
